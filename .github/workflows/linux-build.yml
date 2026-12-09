@@ -39,6 +39,21 @@ jobs:
         run: |
           python3 tests/regression_tests.py
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+
+      - name: Install bridge dependencies
+        run: npm ci
+        working-directory: bridge
+
+      - name: Run attachment unit and integration tests
+        run: npm run test:attachments
+        working-directory: bridge
+
       - name: Display server logs on failure
         if: failure()
         run: |

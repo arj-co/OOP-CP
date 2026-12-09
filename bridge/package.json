@@ -7,7 +7,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "test": "tsx test/bridge.integration.test.ts"
+    "test": "tsx test/bridge.integration.test.ts",
+    "test:attachments": "tsx test/attachments.unit.test.ts && tsx test/attachments.integration.test.ts"
   },
   "keywords": [
     "chat",

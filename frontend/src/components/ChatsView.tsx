@@ -9,7 +9,7 @@ import ChatSidebar from './ChatSidebar';
 import MessageFeed from './MessageFeed';
 import ComposeBar from './ComposeBar';
 import FlightRecorder from './FlightRecorder';
-import { IcHash, IcUser, IcRefresh, IcFlightRecorder } from './icons';
+import { IcHash, IcUser, IcRefresh, IcFlightRecorder, IcPhone, IcVideo } from './icons';
 import type { ChatSocketAPI } from '../hooks/useChatSocket';
 
 interface ChatsViewProps {
@@ -84,6 +84,11 @@ export default function ChatsView({ api, activeContext, onContextChange }: Chats
     }
   };
 
+  const callPeerOnline = activeContext.type === 'dm' && onlineUsers.some(
+    (user) => user.toLowerCase() === activeContext.peer.toLowerCase()
+  );
+  const callControlsDisabled = !callPeerOnline || Boolean(api.call);
+
   return (
     <>
       <ChatSidebar
@@ -107,6 +112,30 @@ export default function ChatsView({ api, activeContext, onContextChange }: Chats
             <span className="text-xs text-secondary">{contextSubtitle()}</span>
           </div>
           <div className="workspace__header-right">
+            {activeContext.type === 'dm' && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon call-start-button"
+                  title={callPeerOnline ? `Start a voice call with ${activeContext.peer}` : `${activeContext.peer} is offline`}
+                  aria-label={`Start a voice call with ${activeContext.peer}`}
+                  disabled={callControlsDisabled}
+                  onClick={() => api.startCall(activeContext.peer, 'audio')}
+                >
+                  <IcPhone size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon call-start-button"
+                  title={callPeerOnline ? `Start a video call with ${activeContext.peer}` : `${activeContext.peer} is offline`}
+                  aria-label={`Start a video call with ${activeContext.peer}`}
+                  disabled={callControlsDisabled}
+                  onClick={() => api.startCall(activeContext.peer, 'video')}
+                >
+                  <IcVideo size={16} />
+                </button>
+              </>
+            )}
             {visibleMessages.length > 0 && (
               <button
                 className={`btn btn-ghost btn-icon ${selectedMessage ? 'btn-active' : ''}`}

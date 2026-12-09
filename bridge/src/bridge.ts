@@ -9,6 +9,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
+import crypto from 'crypto';
 import { WebSocket, WebSocketServer, RawData } from 'ws';
 import { BridgeConfig } from './config.js';
 import { AuthSessionStore, type AuthenticatedIdentity } from './auth.js';
@@ -30,6 +31,18 @@ interface ClientSession {
   pendingTcpWrites: string[];
   remoteAddress: string;
   connectedAt: Date;
+  identity?: { userId: number; username: string };
+}
+
+interface ActiveCall {
+  id: string;
+  callerSessionId: string;
+  callerUsername: string;
+  calleeSessionId: string;
+  calleeUsername: string;
+  mode: 'audio' | 'video';
+  status: 'ringing' | 'connecting';
+  ringTimer: NodeJS.Timeout;
 }
 
 export class ChatWebSocketBridge {
@@ -47,6 +60,9 @@ export class ChatWebSocketBridge {
     string,
     { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   > = new Map();
+  private activeCalls = new Map<string, ActiveCall>();
+  private callIdBySession = new Map<string, string>();
+  private callIdByUser = new Map<string, string>();
 
   constructor(config: BridgeConfig) {
     this.config = config;
@@ -94,7 +110,19 @@ export class ChatWebSocketBridge {
         key: fs.readFileSync(this.config.tlsKeyPath),
         minVersion: 'TLSv1.2',
       }, (req, res) => {
-        void this.handleHttpRequest(req, res);
+        void this.handleHttpRequest(req, res).catch((err: unknown) => {
+          console.error('[Bridge] HTTP request failed:', err instanceof Error ? err.message : 'Unknown error');
+          if (res.headersSent || res.destroyed) {
+            res.destroy();
+            return;
+          }
+          res.writeHead(500, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(JSON.stringify({ error: 'Internal server error', code: 'ERR_INTERNAL' }));
+        });
       });
 
       this.wss = new WebSocketServer({
@@ -257,6 +285,7 @@ export class ChatWebSocketBridge {
               typeof parsed.username === 'string' &&
               parsed.username.length > 0
             ) {
+              session.identity = { userId: parsed.user_id, username: parsed.username };
               const token = this.authStore.issueToken(parsed.user_id, parsed.username, session.id);
               parsed.auth_token = token;
               outbound = JSON.stringify(parsed);
@@ -351,6 +380,12 @@ export class ChatWebSocketBridge {
         return;
       }
 
+      // Call setup is ephemeral and browser-only. Keep it on the authenticated
+      // WSS sessions so SDP/ICE frames never enter chat persistence or logs.
+      if (this.handleCallMessage(session, messageStr)) {
+        return;
+      }
+
       // Format with newline delimiter for wire framing
       const framedData = messageStr + '\n';
 
@@ -381,6 +416,7 @@ export class ChatWebSocketBridge {
    * Cleanly closes both ends of a session and removes it from the registry.
    */
   private destroySession(session: ClientSession, reason: string): void {
+    this.endCallsForSession(session.id);
     this.sessions.delete(session.id);
     this.authStore.revokeByWsSession(session.id);
 
@@ -422,6 +458,41 @@ export class ChatWebSocketBridge {
 
     const parsedUrl = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
+
+    if (req.method === 'GET' && pathname === '/api/calls/ice-config') {
+      const identity = this.authStore.verifyBearerHeader(req.headers.authorization);
+      if (!identity) {
+        res.writeHead(401, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(JSON.stringify({ error: 'Authentication required', code: 'ERR_UNAUTHORIZED' }));
+        return;
+      }
+
+      const iceServers: Record<string, unknown>[] = [];
+      if (this.config.stunUrls.length > 0) {
+        iceServers.push({ urls: this.config.stunUrls });
+      }
+      if (this.config.turnUrls.length > 0 && this.config.turnSharedSecret) {
+        const expiresAt = Math.floor(Date.now() / 1000) + this.config.turnCredentialTtlSeconds;
+        const username = `${expiresAt}:${identity.userId}`;
+        const credential = crypto
+          .createHmac('sha1', this.config.turnSharedSecret)
+          .update(username)
+          .digest('base64');
+        iceServers.push({ urls: this.config.turnUrls, username, credential });
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(JSON.stringify({ iceServers }));
+      return;
+    }
 
     if (req.method === 'GET' && (pathname === '/health' || pathname === '/')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -465,7 +536,9 @@ export class ChatWebSocketBridge {
         res.end(JSON.stringify({ error: 'Authentication required', code: 'ERR_UNAUTHORIZED' }));
         return;
       }
-      const attachmentId = decodeURIComponent(pathname.slice('/api/attachments/'.length));
+      // Attachment IDs are restricted to ASCII hex and hyphens by handleDownload.
+      // Keep the raw path segment so malformed percent-encoding cannot throw here.
+      const attachmentId = pathname.slice('/api/attachments/'.length);
       const forceDownload = parsedUrl.searchParams.get('download') === '1';
       await this.attachmentService.handleDownload(req, res, identity, attachmentId, forceDownload);
       return;
@@ -558,6 +631,183 @@ export class ChatWebSocketBridge {
     };
 
     return { status: 'ok', record };
+  }
+
+  private sendCallFrame(sessionId: string, frame: Record<string, unknown>): void {
+    const session = this.sessions.get(sessionId);
+    if (session?.identity && session.ws.readyState === WebSocket.OPEN) {
+      session.ws.send(JSON.stringify({ version: 1, ...frame }));
+    }
+  }
+
+  private failCall(session: ClientSession, code: string, detail: string): void {
+    this.sendCallFrame(session.id, { type: 'call_failed', code, detail });
+  }
+
+  private handleCallMessage(session: ClientSession, messageStr: string): boolean {
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(messageStr) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+
+    const type = frame.type;
+    if (!['call_start', 'call_accept', 'call_reject', 'call_cancel', 'call_end', 'call_signal'].includes(String(type))) {
+      return false;
+    }
+
+    const identity = session.identity;
+    if (!identity || frame.version !== 1) {
+      this.failCall(session, 'ERR_CALL_UNAUTHORIZED', 'Sign in before starting or joining a call.');
+      return true;
+    }
+
+    if (type === 'call_start') {
+      const to = typeof frame.to === 'string' ? frame.to.trim() : '';
+      const mode = frame.mode;
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(to) || (mode !== 'audio' && mode !== 'video')) {
+        this.failCall(session, 'ERR_CALL_INVALID_REQUEST', 'Choose a valid online user and call type.');
+        return true;
+      }
+      if (to.toLowerCase() === identity.username.toLowerCase()) {
+        this.failCall(session, 'ERR_CALL_SELF', 'You cannot call yourself.');
+        return true;
+      }
+      if (this.callIdByUser.has(identity.username.toLowerCase())) {
+        this.failCall(session, 'ERR_CALL_BUSY', 'You are already in a call.');
+        return true;
+      }
+      const callee = [...this.sessions.values()].find(
+        (candidate) => candidate.identity?.username.toLowerCase() === to.toLowerCase() &&
+          candidate.ws.readyState === WebSocket.OPEN
+      );
+      if (!callee?.identity) {
+        this.failCall(session, 'ERR_CALL_OFFLINE', `${to} is not online.`);
+        return true;
+      }
+      if (this.callIdByUser.has(callee.identity.username.toLowerCase())) {
+        this.failCall(session, 'ERR_CALL_BUSY', `${callee.identity.username} is already in a call.`);
+        return true;
+      }
+
+      const callId = crypto.randomUUID();
+      const call: ActiveCall = {
+        id: callId,
+        callerSessionId: session.id,
+        callerUsername: identity.username,
+        calleeSessionId: callee.id,
+        calleeUsername: callee.identity.username,
+        mode,
+        status: 'ringing',
+        ringTimer: setTimeout(() => this.finishCall(callId, 'call_timeout', 'The call was not answered.'), 30000),
+      };
+      this.activeCalls.set(callId, call);
+      this.callIdBySession.set(session.id, callId);
+      this.callIdBySession.set(callee.id, callId);
+      this.callIdByUser.set(identity.username.toLowerCase(), callId);
+      this.callIdByUser.set(callee.identity.username.toLowerCase(), callId);
+      this.sendCallFrame(session.id, { type: 'call_outgoing', call_id: callId, peer: callee.identity.username, mode, status: 'ringing' });
+      this.sendCallFrame(callee.id, { type: 'call_incoming', call_id: callId, from: identity.username, mode });
+      return true;
+    }
+
+    const callId = typeof frame.call_id === 'string' ? frame.call_id : '';
+    const call = this.activeCalls.get(callId);
+    if (!call || (call.callerSessionId !== session.id && call.calleeSessionId !== session.id)) {
+      this.failCall(session, 'ERR_CALL_NOT_FOUND', 'This call is no longer available.');
+      return true;
+    }
+
+    const isCaller = call.callerSessionId === session.id;
+    const peerSessionId = isCaller ? call.calleeSessionId : call.callerSessionId;
+    if (type === 'call_accept' || type === 'call_reject') {
+      if (isCaller || call.status !== 'ringing') {
+        this.failCall(session, 'ERR_CALL_INVALID_STATE', 'This call can no longer be answered.');
+        return true;
+      }
+      if (type === 'call_reject') {
+        this.finishCall(callId, 'call_rejected', 'The call was declined.');
+        return true;
+      }
+      clearTimeout(call.ringTimer);
+      call.status = 'connecting';
+      this.sendCallFrame(call.callerSessionId, { type: 'call_accepted', call_id: callId, peer: call.calleeUsername, mode: call.mode, role: 'caller' });
+      this.sendCallFrame(call.calleeSessionId, { type: 'call_accepted', call_id: callId, peer: call.callerUsername, mode: call.mode, role: 'callee' });
+      return true;
+    }
+
+    if (type === 'call_cancel') {
+      if (!isCaller || call.status !== 'ringing') {
+        this.failCall(session, 'ERR_CALL_INVALID_STATE', 'Only the caller can cancel a ringing call.');
+        return true;
+      }
+      this.finishCall(callId, 'call_cancelled', 'The caller cancelled the call.');
+      return true;
+    }
+
+    if (type === 'call_end') {
+      this.finishCall(callId, 'call_ended', `${identity.username} ended the call.`);
+      return true;
+    }
+
+    if (type === 'call_signal') {
+      if (call.status !== 'connecting') {
+        this.failCall(session, 'ERR_CALL_INVALID_STATE', 'Signaling is only allowed after the call is accepted.');
+        return true;
+      }
+      const signalType = frame.signal_type;
+      const outbound: Record<string, unknown> = {
+        type: 'call_signal',
+        call_id: callId,
+        signal_id: crypto.randomUUID(),
+        from: identity.username,
+      };
+      if (signalType === 'offer' || signalType === 'answer') {
+        const description = frame.description as Record<string, unknown> | undefined;
+        if (!description || description.type !== signalType || typeof description.sdp !== 'string' || description.sdp.length > 12000) {
+          this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Invalid call session description.');
+          return true;
+        }
+        outbound.signal_type = signalType;
+        outbound.description = description;
+      } else if (signalType === 'ice_candidate') {
+        const candidate = frame.candidate as Record<string, unknown> | undefined;
+        if (!candidate || typeof candidate.candidate !== 'string' || candidate.candidate.length > 4096) {
+          this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Invalid network candidate.');
+          return true;
+        }
+        outbound.signal_type = signalType;
+        outbound.candidate = candidate;
+      } else {
+        this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Unknown call signal type.');
+        return true;
+      }
+      this.sendCallFrame(peerSessionId, outbound);
+      return true;
+    }
+
+    return true;
+  }
+
+  private finishCall(callId: string, event: string, detail: string): void {
+    const call = this.activeCalls.get(callId);
+    if (!call) return;
+    clearTimeout(call.ringTimer);
+    this.activeCalls.delete(callId);
+    this.callIdBySession.delete(call.callerSessionId);
+    this.callIdBySession.delete(call.calleeSessionId);
+    this.callIdByUser.delete(call.callerUsername.toLowerCase());
+    this.callIdByUser.delete(call.calleeUsername.toLowerCase());
+    this.sendCallFrame(call.callerSessionId, { type: event, call_id: callId, detail });
+    this.sendCallFrame(call.calleeSessionId, { type: event, call_id: callId, detail });
+  }
+
+  private endCallsForSession(sessionId: string): void {
+    const callId = this.callIdBySession.get(sessionId);
+    if (callId) {
+      this.finishCall(callId, 'call_ended', 'The other participant disconnected.');
+    }
   }
 
   /**

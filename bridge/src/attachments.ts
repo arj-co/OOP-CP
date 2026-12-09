@@ -87,6 +87,9 @@ export class InMemoryAttachmentAuthorizer implements AttachmentAuthorizer {
 }
 
 const CATEGORIES: AttachmentCategory[] = ['images', 'videos', 'audio', 'documents', 'other'];
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
+const MAX_MULTIPART_PARTS = 4; // file + conversation_type + target_user + room_name
+const MAX_MULTIPART_FIELD_BYTES = 16 * 1024;
 
 const BLOCKED_EXTENSIONS = new Set([
   '.exe', '.dll', '.bat', '.cmd', '.sh', '.ps1', '.psm1', '.msi', '.vbs', '.vbe',
@@ -356,11 +359,11 @@ export class AttachmentService {
     }
 
     const boundary = boundaryMatch[1] || boundaryMatch[2];
+    const maxRequestBytes = this.maxBytes + MULTIPART_OVERHEAD_BYTES;
     const contentLengthHeader = req.headers['content-length'];
     if (contentLengthHeader) {
       const declaredLen = parseInt(contentLengthHeader, 10);
-      // Allow up to 64 KiB of multipart header/form-field overhead above maxBytes
-      if (!isNaN(declaredLen) && declaredLen > this.maxBytes + 64 * 1024) {
+      if (!isNaN(declaredLen) && declaredLen > maxRequestBytes) {
         req.resume();
         sendJson(res, 413, {
           error: `Attachment exceeds maximum allowed size of ${Math.round(this.maxBytes / (1024 * 1024))} MiB`,
@@ -514,6 +517,7 @@ export class AttachmentService {
     } catch (err) {
       await cleanupTemp();
       if (err instanceof HttpError) {
+        if (err.statusCode === 413) req.resume();
         sendJson(res, err.statusCode, { error: err.message, code: err.code });
         return;
       }
@@ -587,8 +591,10 @@ export class AttachmentService {
         res.destroy();
       }
     });
-    req.on('close', () => {
-      readStream.destroy();
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        readStream.destroy();
+      }
     });
     readStream.pipe(res);
   }
@@ -620,6 +626,8 @@ export class AttachmentService {
       const fields = new Map<string, string>();
 
       let hasFile = false;
+      let partCount = 0;
+      let requestBytes = 0;
       let fileBytes = 0;
       const hash = crypto.createHash('sha256');
       let fileStream: fs.WriteStream | null = null;
@@ -704,6 +712,12 @@ export class AttachmentService {
             const headerStr = buffer.subarray(0, sepIdx).toString('utf8');
             buffer = buffer.subarray(sepIdx + headerSep.length);
 
+            partCount += 1;
+            if (partCount > MAX_MULTIPART_PARTS) {
+              fail(new HttpError(400, 'ERR_TOO_MANY_PARTS', 'Multipart upload contains too many parts'));
+              return;
+            }
+
             currentFieldName = '';
             currentFilename = '';
             currentPartMime = '';
@@ -749,11 +763,16 @@ export class AttachmentService {
                 currentFieldChunks.push(buffer.subarray(0, flushLen));
                 buffer = buffer.subarray(flushLen);
                 const totalFieldLen = currentFieldChunks.reduce((acc, c) => acc + c.length, 0);
-                if (totalFieldLen > 16 * 1024) {
+                if (totalFieldLen > MAX_MULTIPART_FIELD_BYTES) {
                   fail(new HttpError(400, 'ERR_FIELD_TOO_LARGE', 'Form field exceeds size limit'));
                   return;
                 }
               }
+              return;
+            }
+            const fieldLength = currentFieldChunks.reduce((acc, c) => acc + c.length, 0) + bIdx;
+            if (fieldLength > MAX_MULTIPART_FIELD_BYTES) {
+              fail(new HttpError(400, 'ERR_FIELD_TOO_LARGE', 'Form field exceeds size limit'));
               return;
             }
             currentFieldChunks.push(buffer.subarray(0, bIdx));
@@ -815,6 +834,17 @@ export class AttachmentService {
 
       req.on('data', (chunk: Buffer) => {
         if (settled) return;
+        requestBytes += chunk.length;
+        if (requestBytes > this.maxBytes + MULTIPART_OVERHEAD_BYTES) {
+          fail(
+            new HttpError(
+              413,
+              'ERR_REQUEST_TOO_LARGE',
+              `Upload request exceeds maximum allowed size of ${Math.round((this.maxBytes + MULTIPART_OVERHEAD_BYTES) / (1024 * 1024))} MiB`
+            )
+          );
+          return;
+        }
         buffer = Buffer.concat([buffer, chunk]);
         req.pause();
         processingChain = processingChain

@@ -175,6 +175,10 @@ async function runTests() {
       pingIntervalMs: 5000,
       tlsCertPath: testTls.certificate,
       tlsKeyPath: testTls.privateKey,
+      stunUrls: [],
+      turnUrls: [],
+      turnSharedSecret: '',
+      turnCredentialTtlSeconds: 600,
     };
 
     bridge = new ChatWebSocketBridge(config);

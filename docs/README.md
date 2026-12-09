@@ -15,6 +15,8 @@ for the C++ TCP Multi-Client Chat Application.
 - [Project Progress & Phase 2 Readiness](PROJECT_PROGRESS_AND_PHASE2_READINESS.md):
   Historical engineering audit, Phase 1/2 hardening record, and Phase 3/4
   implementation notes.
+- [Voice and Video Calls](VOICE_VIDEO_CALLS.md): First-release requirements,
+  signaling and media flow, network setup, and implementation stages.
 - [README](../README.md): Current build instructions, client command reference,
   feature list, and project status.
 
@@ -33,4 +35,5 @@ for the C++ TCP Multi-Client Chat Application.
 Core MVP and Phase 4 server features are complete. Phase 2 adds persistent
 accounts, authenticated identities, Argon2id password hashes, and HTTPS/WSS for
 browser connections. Heartbeat and later media/call work remain outside the
-current scope.
+current scope. One-to-one voice/video calling is now being implemented; see
+[Voice and Video Calls](VOICE_VIDEO_CALLS.md).

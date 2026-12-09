@@ -13,6 +13,7 @@ import PeopleView from './components/PeopleView';
 import RoomsView from './components/RoomsView';
 import HistoryView from './components/HistoryView';
 import LabView from './components/LabView';
+import CallOverlay from './components/CallOverlay';
 
 export default function App() {
   const api = useChatSocket();
@@ -149,6 +150,20 @@ export default function App() {
           onSendRaw={api.sendRawFrame}
         />
       )}
+
+      <CallOverlay
+        call={api.call}
+        signals={api.callSignals}
+        error={api.callError}
+        getIceServers={api.getIceServers}
+        sendSignal={api.sendCallSignal}
+        accept={api.acceptCall}
+        reject={api.rejectCall}
+        cancel={api.cancelCall}
+        end={api.endCall}
+        markActive={api.markCallActive}
+        clearError={api.clearCallError}
+      />
     </div>
   );
 }

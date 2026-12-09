@@ -106,6 +106,28 @@ export interface RoomLifecycleEvent {
   username: string;
 }
 
+/* ── Live call state (ephemeral; never persisted in message history) ── */
+export type CallMode = 'audio' | 'video';
+export type CallDirection = 'incoming' | 'outgoing';
+export type CallStatus = 'starting' | 'ringing' | 'connecting' | 'active';
+
+export interface ActiveCallState {
+  id: string;
+  peer: string;
+  mode: CallMode;
+  direction: CallDirection;
+  status: CallStatus;
+}
+
+export interface CallSignal {
+  id: string;
+  callId: string;
+  from: string;
+  signalType: 'offer' | 'answer' | 'ice_candidate';
+  description?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+}
+
 /* ── Chat context (which conversation is focused) ────────────────── */
 export type ChatContext =
   | { type: 'global' }
