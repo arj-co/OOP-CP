@@ -13,6 +13,7 @@ import fs from 'fs';
 import { WebSocket } from 'ws';
 import { ChatWebSocketBridge } from '../src/bridge.js';
 import { BridgeConfig } from '../src/config.js';
+import { createTestTlsFiles, TestTlsFiles } from './tls-fixture.js';
 
 const TCP_PORT = 8090;
 const BRIDGE_PORT = 8091;
@@ -33,10 +34,11 @@ function findServerExe(): string {
 }
 
 const SERVER_EXE = findServerExe();
-const DB_FILE = path.resolve(path.dirname(SERVER_EXE), '..', 'bridge_test.db');
+const DB_FILE = path.resolve(process.cwd(), '..', 'bridge_test.db');
 
 let serverProc: ChildProcess | null = null;
 let bridge: ChatWebSocketBridge | null = null;
+let tlsFiles: TestTlsFiles | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -48,7 +50,7 @@ class TestClient {
   private messageListeners: ((msg: any) => void)[] = [];
 
   constructor(url: string) {
-    this.ws = new WebSocket(url);
+    this.ws = new WebSocket(url, { rejectUnauthorized: false });
     this.ws.on('message', (data) => {
       try {
         const parsed = JSON.parse(data.toString('utf-8'));
@@ -71,7 +73,12 @@ class TestClient {
   }
 
   public send(msg: any): void {
-    this.ws.send(JSON.stringify(msg));
+    const frame = { ...msg };
+    if (frame.type === 'register_req') {
+      frame.type = 'account_register_req';
+      frame.password = 'IntegrationPassword123';
+    }
+    this.ws.send(JSON.stringify(frame));
   }
 
   public async waitForMessage(predicate: (msg: any) => boolean, timeoutMs = 4000): Promise<any> {
@@ -155,6 +162,8 @@ async function runTests() {
   };
 
   try {
+    const testTls = createTestTlsFiles();
+    tlsFiles = testTls;
     await startBackendServer();
 
     const config: BridgeConfig = {
@@ -162,15 +171,17 @@ async function runTests() {
       bridgePort: BRIDGE_PORT,
       tcpHost: '127.0.0.1',
       tcpPort: TCP_PORT,
-      maxPayloadSize: 2048,
+      maxPayloadSize: 16 * 1024,
       pingIntervalMs: 5000,
+      tlsCertPath: testTls.certificate,
+      tlsKeyPath: testTls.privateKey,
     };
 
     bridge = new ChatWebSocketBridge(config);
     await bridge.start();
-    assert(true, 'Bridge started and listening on ws://127.0.0.1:' + BRIDGE_PORT);
+    assert(true, 'Bridge started and listening on wss://127.0.0.1:' + BRIDGE_PORT);
 
-    const wsUrl = `ws://127.0.0.1:${BRIDGE_PORT}`;
+    const wsUrl = `wss://127.0.0.1:${BRIDGE_PORT}`;
 
     // Test 1: Connect Alice and register
     console.log('\n--- Test 1: First Browser Session Registration (Alice) ---');
@@ -179,13 +190,14 @@ async function runTests() {
 
     alice.send({
       version: 1,
-      type: 'register_req',
+      type: 'account_register_req',
       id: 'reg-alice',
       username: 'Alice',
+      password: 'IntegrationPassword123',
     });
 
-    const aliceAck = await alice.waitForMessage((m) => m.type === 'register_ack' && m.id === 'reg-alice');
-    assert(aliceAck.status === 'ok' && aliceAck.username === 'Alice', 'Alice receives register_ack with status ok');
+    const aliceAck = await alice.waitForMessage((m) => m.type === 'account_register_ack' && m.id === 'reg-alice');
+    assert(aliceAck.status === 'ok' && aliceAck.username === 'Alice', 'Alice receives account_register_ack with status ok');
 
     // Test 2: Connect Bob and attempt duplicate registration
     console.log('\n--- Test 2: Duplicate Username Rejection Across Sessions ---');
@@ -194,9 +206,10 @@ async function runTests() {
 
     bob.send({
       version: 1,
-      type: 'register_req',
+      type: 'account_register_req',
       id: 'reg-dup',
       username: 'alice', // Case-insensitive duplicate
+      password: 'IntegrationPassword123',
     });
 
     const dupErr = await bob.waitForMessage((m) => m.type === 'error' && m.id === 'reg-dup');
@@ -213,12 +226,13 @@ async function runTests() {
 
     bob2.send({
       version: 1,
-      type: 'register_req',
+      type: 'account_register_req',
       id: 'reg-bob',
       username: 'Bob',
+      password: 'IntegrationPassword123',
     });
 
-    const bobAck = await bob2.waitForMessage((m) => m.type === 'register_ack' && m.id === 'reg-bob');
+    const bobAck = await bob2.waitForMessage((m) => m.type === 'account_register_ack' && m.id === 'reg-bob');
     assert(bobAck.status === 'ok' && bobAck.username === 'Bob', 'Bob successfully registered under distinct identity');
 
     // Alice should receive user_joined or system_event join for Bob
@@ -273,11 +287,12 @@ async function runTests() {
     await eve.waitOpen();
     eve.send({
       version: 1,
-      type: 'register_req',
+      type: 'account_register_req',
       id: 'reg-eve',
       username: 'Eve',
+      password: 'IntegrationPassword123',
     });
-    await eve.waitForMessage((m) => m.type === 'register_ack' && m.id === 'reg-eve');
+    await eve.waitForMessage((m) => m.type === 'account_register_ack' && m.id === 'reg-eve');
 
     const eveLeakedDm = eve.messages.find((m) => m.type === 'msg_direct');
     assert(!eveLeakedDm, 'Third-party observer Eve receives 0 direct messages');
@@ -347,7 +362,7 @@ async function runTests() {
 
     // Test 8: Oversized Payload Guard
     console.log('\n--- Test 8: Bridge Wire Limit Guard (Oversized Payloads) ---');
-    const hugeContent = 'A'.repeat(2500);
+    const hugeContent = 'A'.repeat(16 * 1024);
     alice.send({
       version: 1,
       type: 'msg_send',
@@ -356,7 +371,7 @@ async function runTests() {
     });
 
     const sizeErr = await alice.waitForMessage((m) => m.type === 'error' && m.code === 'ERR_MESSAGE_TOO_LARGE');
-    assert(!!sizeErr, 'Bridge safely rejects oversized payload (>2048 bytes) with ERR_MESSAGE_TOO_LARGE');
+    assert(!!sizeErr, 'Bridge safely rejects serialized payloads exceeding 16 KiB with ERR_MESSAGE_TOO_LARGE');
 
     // Test 9: Disconnection Cleanup & Presence Broadcast
     console.log('\n--- Test 9: Disconnection and Presence Propagation ---');
@@ -372,6 +387,59 @@ async function runTests() {
     alice.close();
     eve.close();
 
+    // Verify stored credentials and history survive a fresh browser session.
+    await sleep(200);
+    const wrongPassword = new TestClient(wsUrl);
+    await wrongPassword.waitOpen();
+    wrongPassword.send({
+      version: 1,
+      type: 'login_req',
+      id: 'login-wrong-password',
+      username: 'Alice',
+      password: 'WrongPassword123',
+    });
+    const wrongPasswordError = await wrongPassword.waitForMessage((m) => m.type === 'error' && m.id === 'login-wrong-password');
+    assert(wrongPasswordError.code === 'ERR_INVALID_CREDENTIALS', 'Wrong passphrase returns a generic sign-in error');
+    wrongPassword.close();
+
+    const unknownAccount = new TestClient(wsUrl);
+    await unknownAccount.waitOpen();
+    unknownAccount.send({
+      version: 1,
+      type: 'login_req',
+      id: 'login-unknown-account',
+      username: 'UnknownAccount',
+      password: 'WrongPassword123',
+    });
+    const unknownAccountError = await unknownAccount.waitForMessage((m) => m.type === 'error' && m.id === 'login-unknown-account');
+    assert(unknownAccountError.code === wrongPasswordError.code && unknownAccountError.detail === wrongPasswordError.detail,
+      'Unknown account and incorrect passphrase return the same sign-in response');
+    unknownAccount.close();
+
+    const aliceAgain = new TestClient(wsUrl);
+    await aliceAgain.waitOpen();
+    aliceAgain.send({
+      version: 1,
+      type: 'login_req',
+      id: 'login-alice-again',
+      username: 'Alice',
+      password: 'IntegrationPassword123',
+    });
+    const loginAck = await aliceAgain.waitForMessage((m) => m.type === 'login_ack' && m.id === 'login-alice-again');
+    assert(loginAck.status === 'ok' && loginAck.username === 'Alice' && loginAck.user_id === aliceAck.user_id,
+      'Alice can sign back in with the same stored account identity');
+    aliceAgain.send({
+      version: 1,
+      type: 'history_req',
+      id: 'history-after-login',
+      conversation_type: 'public',
+      limit: 10,
+    });
+    const recoveredHistory = await aliceAgain.waitForMessage((m) => m.type === 'history_resp' && m.id === 'history-after-login');
+    assert(Array.isArray(recoveredHistory.messages) && recoveredHistory.messages.some((m: any) => m.content === 'Hello World from Alice!'),
+      'Alice can retrieve persisted history after signing back in');
+    aliceAgain.close();
+
     console.log(`\n=================================================`);
     console.log(` BRIDGE INTEGRATION TESTS: ALL ${passed} TESTS PASSED!`);
     console.log(`=================================================\n`);
@@ -383,6 +451,8 @@ async function runTests() {
       await bridge.stop();
     }
     await stopBackendServer();
+    tlsFiles?.cleanup();
+    tlsFiles = null;
   }
 }
 

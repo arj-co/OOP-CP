@@ -5,6 +5,7 @@
 
 import { useState, useEffect } from 'react';
 import type { ConnectionStatus, ChatMessage, ProtocolFrame } from '../types';
+import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 import ProtocolLens from './ProtocolLens';
 import { IcLab, IcSend } from './icons';
 
@@ -90,7 +91,7 @@ export default function LabView({
       setLastSentStatus(`Sent at ${new Date().toLocaleTimeString()} (${new TextEncoder().encode(raw).length + 1} wire bytes)`);
       setRawInput('');
     } else {
-      setRawErr('Failed to dispatch — socket closed or message oversized (>2048 bytes).');
+      setRawErr(`Failed to dispatch — socket closed or message oversized (>${MAX_WIRE_FRAME_BYTES.toLocaleString()} bytes).`);
     }
   };
 
@@ -179,7 +180,7 @@ export default function LabView({
                   </div>
                   <div className="attr-row">
                     <span className="attr-key">Protocol Standard</span>
-                    <span className="attr-val">C++17 TCP Chat v1 JSON (strict \n framing, 2048 B limit)</span>
+                    <span className="attr-val">C++17 TCP Chat v1 JSON (strict \n framing, {MAX_WIRE_FRAME_BYTES.toLocaleString()} B limit)</span>
                   </div>
                   <div className="attr-row">
                     <span className="attr-key">Bridge Session Isolation</span>
@@ -293,7 +294,7 @@ export default function LabView({
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: 11, color: rawErr ? 'var(--error)' : 'var(--text-secondary)' }}>
-                    {rawErr || lastSentStatus || 'Frames must satisfy the 2048-byte limit and strict JSON specification.'}
+                    {rawErr || lastSentStatus || `Frames must satisfy the ${MAX_WIRE_FRAME_BYTES.toLocaleString()}-byte limit and strict JSON specification.`}
                   </span>
 
                   <button

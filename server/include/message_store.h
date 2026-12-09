@@ -17,6 +17,15 @@
 struct sqlite3;
 struct sqlite3_stmt;
 
+enum class AccountResult {
+    SUCCESS,
+    USERNAME_TAKEN,
+    INVALID_USERNAME,
+    INVALID_PASSWORD,
+    INVALID_CREDENTIALS,
+    STORAGE_ERROR
+};
+
 class MessageStore {
 public:
     explicit MessageStore(std::string dbPath = "chat_history.db");
@@ -36,21 +45,37 @@ public:
     int64_t getLastId() const;
     int64_t getLastRoomInstanceId() const;
 
+    AccountResult createAccount(const std::string& username,
+                                const std::string& password,
+                                int64_t& outUserId,
+                                std::string& outUsername,
+                                std::string& outErr);
+    AccountResult authenticate(const std::string& username,
+                               const std::string& password,
+                               int64_t& outUserId,
+                               std::string& outUsername,
+                               std::string& outErr);
+    bool findAccount(const std::string& username, int64_t& outUserId, std::string& outUsername, std::string& outErr) const;
+
     // Message storage operations (returns true on success, false on failure)
     bool storePublicMessage(const std::string& sender,
+                            int64_t senderUserId,
                             const std::string& content,
                             int64_t timestamp,
                             std::string& outMsgId,
                             std::string& outErr);
 
     bool storeDirectMessage(const std::string& sender,
+                            int64_t senderUserId,
                             const std::string& recipient,
+                            int64_t recipientUserId,
                             const std::string& content,
                             int64_t timestamp,
                             std::string& outMsgId,
                             std::string& outErr);
 
     bool storeRoomMessage(const std::string& sender,
+                          int64_t senderUserId,
                           const std::string& roomName,
                           int64_t roomInstanceId,
                           const std::string& content,
@@ -66,8 +91,8 @@ public:
                           bool& outHasMore,
                           std::string& outErr);
 
-    bool getDirectHistory(const std::string& user1,
-                          const std::string& user2,
+    bool getDirectHistory(int64_t user1Id,
+                          int64_t user2Id,
                           int limit,
                           std::string_view beforeId,
                           std::string_view afterId,
@@ -106,6 +131,7 @@ private:
     void finalizeStatements();
     bool executeSchema(std::string& outErr);
     bool prepareStatements(std::string& outErr);
+    bool addColumnIfMissing(const char* table, const char* column, const char* definition, std::string& outErr);
 };
 
 #endif // MESSAGE_STORE_H

@@ -50,6 +50,12 @@ std::string restAfterFirstWord(const std::string& text) {
     return trim(text.substr(pos + 1));
 }
 
+void eraseSecret(std::string& secret) noexcept {
+    volatile char* bytes = secret.empty() ? nullptr : secret.data();
+    for (std::size_t i = 0; i < secret.size(); ++i) bytes[i] = 0;
+    secret.clear();
+}
+
 } // namespace
 
 ChatSession::ChatSession(Client& client)
@@ -81,14 +87,24 @@ const std::string& ChatSession::username() const {
     return username_;
 }
 
-ChatSession::RegistrationOutcome ChatSession::registerUser(const std::string& username, std::string& detail) {
+ChatSession::RegistrationOutcome ChatSession::authenticateUser(const std::string& username,
+                                                               std::string& password,
+                                                               bool createAccount,
+                                                               std::string& detail) {
     username_.clear();
     registered_ = false;
     detail.clear();
 
-    auto request = protocol::StructuredMessage::createRegisterReq(
-        username, nextRequestId("reg"));
-    if (!sendStructured(request)) {
+    protocol::StructuredMessage request;
+    request.type = createAccount ? std::string(protocol::TYPE_ACCOUNT_REGISTER_REQ)
+                                 : std::string(protocol::TYPE_LOGIN_REQ);
+    request.username = username;
+    request.password = password;
+    request.id = nextRequestId(createAccount ? "signup" : "login");
+    const bool sent = sendStructured(request);
+    eraseSecret(request.password);
+    eraseSecret(password);
+    if (!sent) {
         return RegistrationOutcome::ConnectionFailed;
     }
 
@@ -104,18 +120,12 @@ ChatSession::RegistrationOutcome ChatSession::registerUser(const std::string& us
         protocol::StructuredMessage message;
         std::string parseError;
         if (!protocol::StructuredMessage::deserialize(line, message, parseError)) {
-            // Tolerate a legacy "OK" response for defensive compatibility.
-            if (line == protocol::RESP_OK) {
-                username_ = username;
-                registered_ = true;
-                return RegistrationOutcome::Success;
-            }
             printPlain("[Warning] Ignoring malformed server frame during registration.");
             continue;
         }
 
-        if (message.type == protocol::TYPE_REGISTER_ACK) {
-            username_ = username;
+        if (message.type == protocol::TYPE_ACCOUNT_REGISTER_ACK || message.type == protocol::TYPE_LOGIN_ACK) {
+            username_ = message.username;
             registered_ = true;
             return RegistrationOutcome::Success;
         }
@@ -130,6 +140,15 @@ ChatSession::RegistrationOutcome ChatSession::registerUser(const std::string& us
             }
             if (message.code == protocol::ERR_INVALID_USERNAME) {
                 return RegistrationOutcome::InvalidUsername;
+            }
+            if (message.code == protocol::ERR_INVALID_CREDENTIALS) {
+                return RegistrationOutcome::InvalidCredentials;
+            }
+            if (message.code == protocol::ERR_PASSWORD_POLICY) {
+                return RegistrationOutcome::PasswordPolicy;
+            }
+            if (message.code == protocol::ERR_LOGIN_THROTTLED) {
+                return RegistrationOutcome::Throttled;
             }
             return RegistrationOutcome::UnexpectedError;
         }
@@ -540,7 +559,9 @@ void ChatSession::printHelp() {
 
 bool ChatSession::sendStructured(const protocol::StructuredMessage& message, bool reportError) {
     std::string wire = message.serializeWire();
+    const bool containsPassword = !message.password.empty();
     if (wire.size() > protocol::MAX_MESSAGE_SIZE) {
+        if (containsPassword) eraseSecret(wire);
         if (reportError) {
             printPlain("[Error] Message exceeds the " +
                        std::to_string(protocol::MAX_MESSAGE_SIZE) +
@@ -548,7 +569,9 @@ bool ChatSession::sendStructured(const protocol::StructuredMessage& message, boo
         }
         return false;
     }
-    if (!client_.send_raw(wire)) {
+    const bool sent = client_.send_raw(wire);
+    if (containsPassword) eraseSecret(wire);
+    if (!sent) {
         if (reportError) {
             printPlain("[Error] Failed to send message: connection lost.");
         }

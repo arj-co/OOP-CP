@@ -10,6 +10,8 @@ export interface BridgeConfig {
   tcpPort: number;
   maxPayloadSize: number;
   pingIntervalMs: number;
+  tlsCertPath: string;
+  tlsKeyPath: string;
 }
 
 function parseArg(flag: string): string | undefined {
@@ -47,7 +49,7 @@ export function loadConfig(): BridgeConfig {
   );
 
   const maxPayloadSize = parseInt(
-    process.env.MAX_PAYLOAD_SIZE || '2048',
+    process.env.MAX_PAYLOAD_SIZE || String(16 * 1024),
     10
   );
 
@@ -56,12 +58,17 @@ export function loadConfig(): BridgeConfig {
     10
   );
 
+  const tlsCertPath = parseArg('--tls-cert') || process.env.BRIDGE_TLS_CERT || '';
+  const tlsKeyPath = parseArg('--tls-key') || process.env.BRIDGE_TLS_KEY || '';
+
   return {
     bridgeHost,
     bridgePort: isNaN(bridgePort) ? 8081 : bridgePort,
     tcpHost,
     tcpPort: isNaN(tcpPort) ? 8080 : tcpPort,
-    maxPayloadSize: isNaN(maxPayloadSize) ? 2048 : maxPayloadSize,
+    maxPayloadSize: isNaN(maxPayloadSize) ? 16 * 1024 : maxPayloadSize,
     pingIntervalMs: isNaN(pingIntervalMs) ? 30000 : pingIntervalMs,
+    tlsCertPath,
+    tlsKeyPath,
   };
 }

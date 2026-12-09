@@ -22,9 +22,16 @@ else()
     set(SQLITE_TARGET SQLite::SQLite3)
 endif()
 
+# Password hashing for persistent accounts
+find_path(ARGON2_INCLUDE_DIR NAMES argon2.h)
+find_library(ARGON2_LIBRARY NAMES argon2 libargon2)
+if(NOT ARGON2_INCLUDE_DIR OR NOT ARGON2_LIBRARY)
+    message(FATAL_ERROR "Argon2 library and headers are required (install the platform Argon2 development package).")
+endif()
+
 # Platform-specific socket libraries
 if(WIN32)
-    set(PLATFORM_NETWORK_LIBS ws2_32)
+    set(PLATFORM_NETWORK_LIBS ws2_32 bcrypt)
 else()
     set(PLATFORM_NETWORK_LIBS "")
 endif()
@@ -40,9 +47,10 @@ add_executable(chat_server
     server/src/room_manager.cpp
     server/src/message_store.cpp
     server/src/logger.cpp
+    server/src/secure_random.cpp
 )
-target_include_directories(chat_server PRIVATE server/include common/include)
-target_link_libraries(chat_server PRIVATE Threads::Threads ${PLATFORM_NETWORK_LIBS} ${SQLITE_TARGET})
+target_include_directories(chat_server PRIVATE server/include common/include ${ARGON2_INCLUDE_DIR})
+target_link_libraries(chat_server PRIVATE Threads::Threads ${PLATFORM_NETWORK_LIBS} ${SQLITE_TARGET} ${ARGON2_LIBRARY})
 
 # Client executable target
 add_executable(chat_client

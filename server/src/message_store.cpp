@@ -7,6 +7,10 @@
 #include <cctype>
 #include <algorithm>
 #include <sstream>
+#include <array>
+#include <mutex>
+#include <argon2.h>
+#include "secure_random.h"
 
 MessageStore::MessageStore(std::string dbPath)
     : m_dbPath(std::move(dbPath)) {
@@ -57,6 +61,187 @@ std::string MessageStore::makeDirectPair(std::string_view u1, std::string_view u
     }
 }
 
+namespace {
+constexpr uint32_t ARGON2_ITERATIONS = 2;
+constexpr uint32_t ARGON2_MEMORY_KIB = 19 * 1024;
+constexpr uint32_t ARGON2_PARALLELISM = 1;
+constexpr size_t PASSWORD_MIN_BYTES = 8;
+constexpr size_t PASSWORD_MAX_BYTES = 256;
+std::mutex g_argonMutex;
+
+std::string normalizeUsername(std::string_view username) {
+    std::string normalized;
+    normalized.reserve(username.size());
+    for (unsigned char ch : username) {
+        normalized.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return normalized;
+}
+
+const std::string& dummyPasswordHash() {
+    static const std::string hash = [] {
+        const std::array<unsigned char, 16> salt = {
+            0x6d, 0x4f, 0x12, 0x93, 0x2a, 0x71, 0x88, 0x0c,
+            0x17, 0xbb, 0x45, 0x69, 0x01, 0x2e, 0x9a, 0xd3};
+        std::array<char, 256> encoded{};
+        if (argon2id_hash_encoded(ARGON2_ITERATIONS, ARGON2_MEMORY_KIB, ARGON2_PARALLELISM,
+                                  "chat-dummy", 10, salt.data(), salt.size(), 32,
+                                  encoded.data(), encoded.size()) != ARGON2_OK) {
+            return std::string{};
+        }
+        return std::string(encoded.data());
+    }();
+    return hash;
+}
+}
+
+AccountResult MessageStore::createAccount(const std::string& username,
+                                          const std::string& password,
+                                          int64_t& outUserId,
+                                          std::string& outUsername,
+                                          std::string& outErr) {
+    outUserId = 0;
+    outUsername.clear();
+    if (!protocol::isValidUsername(username)) {
+        return AccountResult::INVALID_USERNAME;
+    }
+    if (password.size() < PASSWORD_MIN_BYTES || password.size() > PASSWORD_MAX_BYTES) {
+        return AccountResult::INVALID_PASSWORD;
+    }
+
+    std::array<unsigned char, 16> salt{};
+    if (!secureRandomBytes(salt.data(), salt.size())) {
+        outErr = "Secure random salt generation failed";
+        return AccountResult::STORAGE_ERROR;
+    }
+    std::array<char, 256> encoded{};
+    int hashResult = ARGON2_OK;
+    {
+        std::lock_guard<std::mutex> hashLock(g_argonMutex);
+        hashResult = argon2id_hash_encoded(
+            ARGON2_ITERATIONS, ARGON2_MEMORY_KIB, ARGON2_PARALLELISM,
+            password.data(), password.size(), salt.data(), salt.size(), 32,
+            encoded.data(), encoded.size());
+    }
+    if (hashResult != ARGON2_OK) {
+        outErr = "Password hashing failed";
+        return AccountResult::STORAGE_ERROR;
+    }
+
+    const std::string normalized = normalizeUsername(username);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) {
+        outErr = "Database not initialized";
+        return AccountResult::STORAGE_ERROR;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "INSERT INTO users (username, username_norm, password_hash, created_at) VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER));";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        outErr = sqlite3_errmsg(m_db);
+        return AccountResult::STORAGE_ERROR;
+    }
+    sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, normalized.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, encoded.data(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) {
+        outUserId = sqlite3_last_insert_rowid(m_db);
+        outUsername = username;
+        sqlite3_finalize(stmt);
+        return AccountResult::SUCCESS;
+    }
+    if (rc == SQLITE_CONSTRAINT || rc == SQLITE_CONSTRAINT_UNIQUE) {
+        sqlite3_finalize(stmt);
+        return AccountResult::USERNAME_TAKEN;
+    }
+    outErr = sqlite3_errmsg(m_db);
+    sqlite3_finalize(stmt);
+    return AccountResult::STORAGE_ERROR;
+}
+
+AccountResult MessageStore::authenticate(const std::string& username,
+                                         const std::string& password,
+                                         int64_t& outUserId,
+                                         std::string& outUsername,
+                                         std::string& outErr) {
+    outUserId = 0;
+    outUsername.clear();
+    if (!protocol::isValidUsername(username) || password.empty() || password.size() > PASSWORD_MAX_BYTES) {
+        return AccountResult::INVALID_CREDENTIALS;
+    }
+
+    int64_t foundId = 0;
+    std::string foundUsername;
+    std::string storedHash;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_db) {
+            outErr = "Database not initialized";
+            return AccountResult::STORAGE_ERROR;
+        }
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql = "SELECT id, username, password_hash FROM users WHERE username_norm = ? LIMIT 1;";
+        if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            outErr = sqlite3_errmsg(m_db);
+            return AccountResult::STORAGE_ERROR;
+        }
+        const std::string normalized = normalizeUsername(username);
+        sqlite3_bind_text(stmt, 1, normalized.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            foundId = sqlite3_column_int64(stmt, 0);
+            const auto* name = sqlite3_column_text(stmt, 1);
+            const auto* hash = sqlite3_column_text(stmt, 2);
+            if (name) foundUsername = reinterpret_cast<const char*>(name);
+            if (hash) storedHash = reinterpret_cast<const char*>(hash);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    bool hashMatches = false;
+    {
+        std::lock_guard<std::mutex> hashLock(g_argonMutex);
+        const std::string& candidateHash = storedHash.empty() ? dummyPasswordHash() : storedHash;
+        hashMatches = !candidateHash.empty() &&
+            argon2id_verify(candidateHash.c_str(), password.data(), password.size()) == ARGON2_OK;
+    }
+    if (foundId == 0 || !hashMatches) {
+        return AccountResult::INVALID_CREDENTIALS;
+    }
+    outUserId = foundId;
+    outUsername = std::move(foundUsername);
+    return AccountResult::SUCCESS;
+}
+
+bool MessageStore::findAccount(const std::string& username, int64_t& outUserId, std::string& outUsername, std::string& outErr) const {
+    outUserId = 0;
+    outUsername.clear();
+    if (!protocol::isValidUsername(username)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) {
+        outErr = "Database not initialized";
+        return false;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT id, username FROM users WHERE username_norm = ? LIMIT 1;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        outErr = sqlite3_errmsg(m_db);
+        return false;
+    }
+    const std::string normalized = normalizeUsername(username);
+    sqlite3_bind_text(stmt, 1, normalized.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        outUserId = sqlite3_column_int64(stmt, 0);
+        const auto* name = sqlite3_column_text(stmt, 1);
+        if (name) outUsername = reinterpret_cast<const char*>(name);
+    } else if (rc != SQLITE_DONE) {
+        outErr = sqlite3_errmsg(m_db);
+    }
+    sqlite3_finalize(stmt);
+    return outUserId > 0;
+}
+
 int64_t MessageStore::parseCursorId(std::string_view cursorStr) {
     if (cursorStr.empty()) {
         return 0;
@@ -76,12 +261,21 @@ bool MessageStore::executeSchema(std::string& outErr) {
         "PRAGMA journal_mode=WAL;\n"
         "PRAGMA synchronous=NORMAL;\n"
         "PRAGMA foreign_keys=ON;\n"
+        "CREATE TABLE IF NOT EXISTS users (\n"
+        "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+        "    username TEXT NOT NULL,\n"
+        "    username_norm TEXT NOT NULL UNIQUE,\n"
+        "    password_hash TEXT NOT NULL,\n"
+        "    created_at INTEGER NOT NULL\n"
+        ");\n"
         "CREATE TABLE IF NOT EXISTS messages (\n"
         "    id INTEGER PRIMARY KEY,\n"
         "    msg_id TEXT UNIQUE NOT NULL,\n"
         "    conv_type TEXT NOT NULL,\n"
         "    sender TEXT NOT NULL,\n"
+        "    sender_user_id INTEGER REFERENCES users(id),\n"
         "    recipient TEXT,\n"
+        "    recipient_user_id INTEGER REFERENCES users(id),\n"
         "    direct_pair TEXT,\n"
         "    room_name TEXT,\n"
         "    room_instance_id INTEGER,\n"
@@ -99,13 +293,50 @@ bool MessageStore::executeSchema(std::string& outErr) {
         if (errMsg) sqlite3_free(errMsg);
         return false;
     }
+    if (!addColumnIfMissing("messages", "sender_user_id", "INTEGER REFERENCES users(id)", outErr) ||
+        !addColumnIfMissing("messages", "recipient_user_id", "INTEGER REFERENCES users(id)", outErr)) {
+        return false;
+    }
+    const char* userIndexSql = "CREATE INDEX IF NOT EXISTS idx_messages_direct_users ON messages(conv_type, sender_user_id, recipient_user_id, id ASC);";
+    if (sqlite3_exec(m_db, userIndexSql, nullptr, nullptr, &errMsg) != SQLITE_OK) {
+        outErr = errMsg ? errMsg : "Failed to create message identity index";
+        if (errMsg) sqlite3_free(errMsg);
+        return false;
+    }
+    return true;
+}
+
+bool MessageStore::addColumnIfMissing(const char* table, const char* column, const char* definition, std::string& outErr) {
+    std::string pragma = "PRAGMA table_info(" + std::string(table) + ");";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, pragma.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        outErr = sqlite3_errmsg(m_db);
+        return false;
+    }
+    bool exists = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(stmt, 1);
+        if (name && std::string_view(reinterpret_cast<const char*>(name)) == column) {
+            exists = true;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (exists) return true;
+    const std::string alter = "ALTER TABLE " + std::string(table) + " ADD COLUMN " + column + " " + definition + ";";
+    char* errMsg = nullptr;
+    if (sqlite3_exec(m_db, alter.c_str(), nullptr, nullptr, &errMsg) != SQLITE_OK) {
+        outErr = errMsg ? errMsg : "Failed to add identity column";
+        if (errMsg) sqlite3_free(errMsg);
+        return false;
+    }
     return true;
 }
 
 bool MessageStore::prepareStatements(std::string& outErr) {
     const char* sqlInsert =
-        "INSERT INTO messages (id, msg_id, conv_type, sender, recipient, direct_pair, room_name, room_instance_id, content, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        "INSERT INTO messages (id, msg_id, conv_type, sender, sender_user_id, recipient, recipient_user_id, direct_pair, room_name, room_instance_id, content, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
 
     int rc = sqlite3_prepare_v2(m_db, sqlInsert, -1, &m_stmtInsert, nullptr);
     if (rc != SQLITE_OK) {
@@ -133,6 +364,18 @@ bool MessageStore::init(std::string& outErr) {
         sqlite3_close_v2(m_db);
         m_db = nullptr;
         return false;
+    }
+
+    // Precompute the dummy verifier before accepting clients so unknown-user
+    // logins perform one Argon2id verification, just like wrong-password logins.
+    {
+        std::lock_guard<std::mutex> hashLock(g_argonMutex);
+        if (dummyPasswordHash().empty()) {
+            outErr = "Failed to initialize password verification";
+            sqlite3_close_v2(m_db);
+            m_db = nullptr;
+            return false;
+        }
     }
 
     // Retrieve high-water mark for message IDs
@@ -166,6 +409,7 @@ bool MessageStore::init(std::string& outErr) {
 }
 
 bool MessageStore::storePublicMessage(const std::string& sender,
+                                     int64_t senderUserId,
                                      const std::string& content,
                                      int64_t timestamp,
                                      std::string& outMsgId,
@@ -191,12 +435,15 @@ bool MessageStore::storePublicMessage(const std::string& sender,
     sqlite3_bind_text(m_stmtInsert, 2, msgId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(m_stmtInsert, 3, "public", -1, SQLITE_STATIC);
     sqlite3_bind_text(m_stmtInsert, 4, sender.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_null(m_stmtInsert, 5); // recipient
-    sqlite3_bind_null(m_stmtInsert, 6); // direct_pair
-    sqlite3_bind_null(m_stmtInsert, 7); // room_name
-    sqlite3_bind_int64(m_stmtInsert, 8, 0); // room_instance_id
-    sqlite3_bind_text(m_stmtInsert, 9, content.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(m_stmtInsert, 10, timestamp);
+    if (senderUserId > 0) sqlite3_bind_int64(m_stmtInsert, 5, senderUserId);
+    else sqlite3_bind_null(m_stmtInsert, 5);
+    sqlite3_bind_null(m_stmtInsert, 6); // recipient
+    sqlite3_bind_null(m_stmtInsert, 7); // recipient_user_id
+    sqlite3_bind_null(m_stmtInsert, 8); // direct_pair
+    sqlite3_bind_null(m_stmtInsert, 9); // room_name
+    sqlite3_bind_int64(m_stmtInsert, 10, 0); // room_instance_id
+    sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -214,7 +461,9 @@ bool MessageStore::storePublicMessage(const std::string& sender,
 }
 
 bool MessageStore::storeDirectMessage(const std::string& sender,
+                                     int64_t senderUserId,
                                      const std::string& recipient,
+                                     int64_t recipientUserId,
                                      const std::string& content,
                                      int64_t timestamp,
                                      std::string& outMsgId,
@@ -232,7 +481,9 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
 
     int64_t nextId = ++m_lastId;
     std::string msgId = "msg-" + std::to_string(nextId);
-    std::string pair = makeDirectPair(sender, recipient);
+    const int64_t firstId = std::min(senderUserId, recipientUserId);
+    const int64_t secondId = std::max(senderUserId, recipientUserId);
+    std::string pair = std::to_string(firstId) + ":" + std::to_string(secondId);
 
     sqlite3_reset(m_stmtInsert);
     sqlite3_clear_bindings(m_stmtInsert);
@@ -241,12 +492,15 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
     sqlite3_bind_text(m_stmtInsert, 2, msgId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(m_stmtInsert, 3, "direct", -1, SQLITE_STATIC);
     sqlite3_bind_text(m_stmtInsert, 4, sender.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(m_stmtInsert, 5, recipient.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(m_stmtInsert, 6, pair.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_null(m_stmtInsert, 7); // room_name
-    sqlite3_bind_int64(m_stmtInsert, 8, 0); // room_instance_id
-    sqlite3_bind_text(m_stmtInsert, 9, content.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(m_stmtInsert, 10, timestamp);
+    if (senderUserId > 0) sqlite3_bind_int64(m_stmtInsert, 5, senderUserId);
+    else sqlite3_bind_null(m_stmtInsert, 5);
+    sqlite3_bind_text(m_stmtInsert, 6, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_stmtInsert, 7, recipientUserId);
+    sqlite3_bind_text(m_stmtInsert, 8, pair.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_null(m_stmtInsert, 9); // room_name
+    sqlite3_bind_int64(m_stmtInsert, 10, 0); // room_instance_id
+    sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -264,6 +518,7 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
 }
 
 bool MessageStore::storeRoomMessage(const std::string& sender,
+                                   int64_t senderUserId,
                                    const std::string& roomName,
                                    int64_t roomInstanceId,
                                    const std::string& content,
@@ -291,12 +546,14 @@ bool MessageStore::storeRoomMessage(const std::string& sender,
     sqlite3_bind_text(m_stmtInsert, 2, msgId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(m_stmtInsert, 3, "room", -1, SQLITE_STATIC);
     sqlite3_bind_text(m_stmtInsert, 4, sender.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_null(m_stmtInsert, 5); // recipient
-    sqlite3_bind_null(m_stmtInsert, 6); // direct_pair
-    sqlite3_bind_text(m_stmtInsert, 7, roomName.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(m_stmtInsert, 8, roomInstanceId);
-    sqlite3_bind_text(m_stmtInsert, 9, content.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(m_stmtInsert, 10, timestamp);
+    sqlite3_bind_int64(m_stmtInsert, 5, senderUserId);
+    sqlite3_bind_null(m_stmtInsert, 6); // recipient
+    sqlite3_bind_null(m_stmtInsert, 7); // recipient_user_id
+    sqlite3_bind_null(m_stmtInsert, 8); // direct_pair
+    sqlite3_bind_text(m_stmtInsert, 9, roomName.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_stmtInsert, 10, roomInstanceId);
+    sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -388,8 +645,8 @@ bool MessageStore::getPublicHistory(int limit,
     return true;
 }
 
-bool MessageStore::getDirectHistory(const std::string& user1,
-                                   const std::string& user2,
+bool MessageStore::getDirectHistory(int64_t user1Id,
+                                   int64_t user2Id,
                                    int limit,
                                    std::string_view beforeId,
                                    std::string_view afterId,
@@ -408,10 +665,9 @@ bool MessageStore::getDirectHistory(const std::string& user1,
 
     int64_t bId = parseCursorId(beforeId);
     int64_t aId = parseCursorId(afterId);
-    std::string pair = makeDirectPair(user1, user2);
 
     std::ostringstream sql;
-    sql << "SELECT msg_id, conv_type, sender, recipient, content, created_at, id FROM messages WHERE conv_type = 'direct' AND direct_pair = ? ";
+    sql << "SELECT msg_id, conv_type, sender, recipient, content, created_at, id FROM messages WHERE conv_type = 'direct' AND ((sender_user_id = ? AND recipient_user_id = ?) OR (sender_user_id = ? AND recipient_user_id = ?)) ";
     bool isDesc = true;
     if (bId > 0) {
         sql << "AND id < ? ORDER BY id DESC LIMIT ?;";
@@ -432,7 +688,10 @@ bool MessageStore::getDirectHistory(const std::string& user1,
     }
 
     int bindIdx = 1;
-    sqlite3_bind_text(stmt, bindIdx++, pair.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, bindIdx++, user1Id);
+    sqlite3_bind_int64(stmt, bindIdx++, user2Id);
+    sqlite3_bind_int64(stmt, bindIdx++, user2Id);
+    sqlite3_bind_int64(stmt, bindIdx++, user1Id);
     if (bId > 0) {
         sqlite3_bind_int64(stmt, bindIdx++, bId);
     } else if (aId > 0) {

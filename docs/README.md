@@ -10,6 +10,8 @@ for the C++ TCP Multi-Client Chat Application.
 - [Protocol Specification](PROTOCOL_SPECIFICATION.md): Complete Structured
   Protocol v1 schema, legacy v0 compatibility, validation rules, error codes,
   private messaging, rooms, and persistent history.
+- [Phase 2 Setup](PHASE2_SETUP.md): Account behavior, local HTTPS/WSS setup,
+  certificate trust, and the same-machine console client boundary.
 - [Project Progress & Phase 2 Readiness](PROJECT_PROGRESS_AND_PHASE2_READINESS.md):
   Historical engineering audit, Phase 1/2 hardening record, and Phase 3/4
   implementation notes.
@@ -20,7 +22,7 @@ for the C++ TCP Multi-Client Chat Application.
 
 - **Server (`server/`)**: Listening socket, per-client worker threads, client
   registry, room manager, SQLite message store, and logging.
-- **Client (`client/`)**: Structured registration, console command handling,
+- **Client (`client/`)**: Account sign-in, console command handling,
   sender/receiver workers, and non-blocking console input.
 - **Common (`common/`)**: Shared protocol constants, structured message
   serialization, and the zero-dependency JSON parser.
@@ -28,7 +30,7 @@ for the C++ TCP Multi-Client Chat Application.
 
 ## Current status
 
-Core MVP and Phase 4 server features are complete. The interactive console
-client supports public chat, private messages, rooms, online user listings, and
-persistent history. Authentication, heartbeat, TLS, and GUI work remain outside
-the current scope.
+Core MVP and Phase 4 server features are complete. Phase 2 adds persistent
+accounts, authenticated identities, Argon2id password hashes, and HTTPS/WSS for
+browser connections. Heartbeat and later media/call work remain outside the
+current scope.

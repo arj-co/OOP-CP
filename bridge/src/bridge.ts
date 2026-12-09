@@ -4,7 +4,9 @@
  * enforcing LF framing ('\n'), wire-size constraints, and clean session lifecycle.
  */
 
-import http from 'http';
+import https from 'https';
+import type { IncomingMessage } from 'http';
+import fs from 'fs';
 import net from 'net';
 import { WebSocket, WebSocketServer, RawData } from 'ws';
 import { BridgeConfig } from './config.js';
@@ -22,7 +24,7 @@ interface ClientSession {
 
 export class ChatWebSocketBridge {
   private config: BridgeConfig;
-  private httpServer: http.Server | null = null;
+  private httpServer: https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private sessions: Map<string, ClientSession> = new Map();
   private sessionCounter: number = 0;
@@ -34,12 +36,23 @@ export class ChatWebSocketBridge {
   }
 
   /**
-   * Starts the HTTP and WebSocket bridge server.
+   * Starts the HTTPS and secure WebSocket bridge server.
    */
   public async start(): Promise<void> {
+    if (!this.config.tlsCertPath || !this.config.tlsKeyPath) {
+      throw new Error('WSS is required. Set BRIDGE_TLS_CERT and BRIDGE_TLS_KEY to a trusted certificate and private key.');
+    }
+    if (this.config.tcpHost !== '127.0.0.1') {
+      throw new Error('The C++ backend must use TCP_HOST=127.0.0.1 so credentials stay on the local machine.');
+    }
     return new Promise((resolve, reject) => {
-      // Create HTTP server for health checking and WebSocket upgrade
-      this.httpServer = http.createServer((req, res) => {
+      // TLS terminates here. The C++ backend is bound to loopback, so the
+      // bridge-to-server TCP hop never crosses the LAN.
+      this.httpServer = https.createServer({
+        cert: fs.readFileSync(this.config.tlsCertPath),
+        key: fs.readFileSync(this.config.tlsKeyPath),
+        minVersion: 'TLSv1.2',
+      }, (req, res) => {
         // Simple health and readiness endpoint
         if (req.url === '/health' || req.url === '/') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -63,7 +76,7 @@ export class ChatWebSocketBridge {
         maxPayload: this.config.maxPayloadSize * 2, // Allow reasonable envelope overhead before rejection
       });
 
-      this.wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+      this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
         this.handleNewWebSocketConnection(ws, req);
       });
 
@@ -84,7 +97,7 @@ export class ChatWebSocketBridge {
 
       this.httpServer.listen(this.config.bridgePort, this.config.bridgeHost, () => {
         console.log(
-          `[Bridge] WebSocket bridge listening on ws://${this.config.bridgeHost}:${this.config.bridgePort}`
+          `[Bridge] Secure WebSocket bridge listening on wss://${this.config.bridgeHost}:${this.config.bridgePort}`
         );
         console.log(
           `[Bridge] Forwarding 1:1 sessions to TCP server at ${this.config.tcpHost}:${this.config.tcpPort}`
@@ -135,7 +148,7 @@ export class ChatWebSocketBridge {
   /**
    * Handles a new incoming browser WebSocket connection by spawning a dedicated TCP socket.
    */
-  private handleNewWebSocketConnection(ws: WebSocket, req: http.IncomingMessage): void {
+  private handleNewWebSocketConnection(ws: WebSocket, req: IncomingMessage): void {
     if (this.isShuttingDown) {
       ws.close(1001, 'Bridge is shutting down');
       return;
@@ -247,7 +260,21 @@ export class ChatWebSocketBridge {
         return;
       }
 
-      // Enforce wire limit invariant (2048 bytes with trailing newline)
+      // The C++ backend sees the bridge's loopback socket as the peer. Inject
+      // the bridge-observed address on authentication requests so throttling
+      // applies to the actual browser device. Overwrite any client-supplied value.
+      try {
+        const parsed = JSON.parse(messageStr) as Record<string, unknown>;
+        if (parsed.version === 1 &&
+            (parsed.type === 'account_register_req' || parsed.type === 'login_req')) {
+          parsed.client_ip = session.remoteAddress;
+          messageStr = JSON.stringify(parsed);
+        }
+      } catch {
+        // Leave malformed input unchanged for the C++ protocol parser to reject.
+      }
+
+      // Enforce the configured wire limit, including the trailing newline.
       const wireSize = Buffer.byteLength(messageStr, 'utf-8') + 1; // +1 for '\n'
       if (wireSize > this.config.maxPayloadSize) {
         console.warn(

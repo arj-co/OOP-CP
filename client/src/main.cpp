@@ -1,6 +1,6 @@
 // main.cpp - Entry point for the chat client application.
-// Prompts for server IP, port, and username, performs the structured v1
-// registration handshake, then starts the sender and receiver workers.
+// Prompts for the local server, account mode, username, and passphrase,
+// performs the structured v1 authentication handshake, then starts chat.
 
 #include "client.h"
 #include "chat_session.h"
@@ -11,6 +11,54 @@
 
 #include <iostream>
 #include <string>
+#include <cctype>
+
+#ifdef _WIN32
+#include <conio.h>
+#include <io.h>
+#include <cstdio>
+#else
+#include <termios.h>
+#include <unistd.h>
+#endif
+
+namespace {
+std::string readPassword() {
+    std::string password;
+    std::cout << "Passphrase (input hidden): " << std::flush;
+#ifdef _WIN32
+    if (_isatty(_fileno(stdin)) == 0) {
+        std::getline(std::cin, password);
+        std::cout << std::endl;
+        return password;
+    }
+    for (;;) {
+        const int ch = _getch();
+        if (ch == '\r' || ch == '\n') break;
+        if (ch == 8) {
+            if (!password.empty()) password.pop_back();
+            continue;
+        }
+        if (ch >= 0 && ch != 0 && password.size() < 256) password.push_back(static_cast<char>(ch));
+    }
+#else
+    termios oldSettings{};
+    termios newSettings{};
+    const bool canHide = tcgetattr(STDIN_FILENO, &oldSettings) == 0;
+    if (canHide) {
+        newSettings = oldSettings;
+        newSettings.c_lflag &= static_cast<tcflag_t>(~ECHO);
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &newSettings);
+    }
+    std::getline(std::cin, password);
+    if (canHide) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldSettings);
+    }
+#endif
+    std::cout << std::endl;
+    return password;
+}
+}
 
 int main() {
     std::cout << "================================" << std::endl;
@@ -39,10 +87,16 @@ int main() {
     client.set_server_info(ip_input, port);
     ChatSession session(client);
 
-    constexpr int MAX_REGISTRATION_ATTEMPTS = 5;
-    bool registration_successful = false;
+    std::string mode_input;
+    std::cout << "[L]og in or [C]reate account? (L): ";
+    std::getline(std::cin, mode_input);
+    const bool create_account = !mode_input.empty() &&
+        (std::tolower(static_cast<unsigned char>(mode_input[0])) == 'c');
 
-    for (int attempt = 1; attempt <= MAX_REGISTRATION_ATTEMPTS; ++attempt) {
+    constexpr int MAX_AUTH_ATTEMPTS = 5;
+    bool authentication_successful = false;
+
+    for (int attempt = 1; attempt <= MAX_AUTH_ATTEMPTS; ++attempt) {
         if (!client.is_connected()) {
             std::cout << "Connecting to server..." << std::endl;
             if (!client.connect_to_server()) {
@@ -55,7 +109,7 @@ int main() {
         if (attempt == 1) {
             std::cout << "Username: ";
         } else {
-            std::cout << "Username (attempt " << attempt << " of " << MAX_REGISTRATION_ATTEMPTS << "): ";
+            std::cout << "Username (attempt " << attempt << " of " << MAX_AUTH_ATTEMPTS << "): ";
         }
 
         std::string username_input;
@@ -65,27 +119,35 @@ int main() {
             return 0;
         }
 
+        std::string password_input = readPassword();
         std::string detail;
-        ChatSession::RegistrationOutcome outcome = session.registerUser(username_input, detail);
+        ChatSession::RegistrationOutcome outcome = session.authenticateUser(
+            username_input, password_input, create_account, detail);
         if (outcome == ChatSession::RegistrationOutcome::Success) {
-            registration_successful = true;
-            std::cout << "Registration successful! Welcome, " << session.username() << "." << std::endl << std::endl;
+            authentication_successful = true;
+            std::cout << (create_account ? "Account created" : "Signed in")
+                      << ". Welcome, " << session.username() << "." << std::endl << std::endl;
             break;
         }
 
         if (outcome == ChatSession::RegistrationOutcome::UsernameTaken) {
-            std::cerr << "[Error] Username '" << username_input
-                      << "' is already taken. Please choose another username." << std::endl;
+            std::cerr << "[Error] That username is unavailable." << std::endl;
         } else if (outcome == ChatSession::RegistrationOutcome::InvalidUsername) {
             std::cerr << "[Error] Username '" << username_input << "' is invalid." << std::endl;
             std::cerr << "Rules: 1-" << protocol::MAX_USERNAME_LENGTH
                       << " characters, alphanumeric (a-z, A-Z, 0-9), underscores (_), and hyphens (-) only." << std::endl;
         } else if (outcome == ChatSession::RegistrationOutcome::ConnectionFailed) {
-            std::cerr << "[Error] Server disconnected during registration." << std::endl;
+            std::cerr << "[Error] Server disconnected during sign-in." << std::endl;
             client.disconnect();
             return 1;
+        } else if (outcome == ChatSession::RegistrationOutcome::InvalidCredentials) {
+            std::cerr << "[Error] Username or passphrase is incorrect, or this account is already signed in." << std::endl;
+        } else if (outcome == ChatSession::RegistrationOutcome::PasswordPolicy) {
+            std::cerr << "[Error] Account passphrases must contain at least 8 UTF-8 bytes." << std::endl;
+        } else if (outcome == ChatSession::RegistrationOutcome::Throttled) {
+            std::cerr << "[Error] Too many attempts. Wait 30 seconds and try again." << std::endl;
         } else {
-            std::cerr << "[Error] Registration failed";
+            std::cerr << "[Error] Authentication failed";
             if (!detail.empty()) {
                 std::cerr << ": " << detail;
             }
@@ -93,14 +155,14 @@ int main() {
         }
 
         client.disconnect();
-        if (attempt == MAX_REGISTRATION_ATTEMPTS) {
-            std::cerr << "[Error] Maximum registration attempts (" << MAX_REGISTRATION_ATTEMPTS
+        if (attempt == MAX_AUTH_ATTEMPTS) {
+            std::cerr << "[Error] Maximum sign-in attempts (" << MAX_AUTH_ATTEMPTS
                       << ") reached. Exiting." << std::endl;
             return 1;
         }
     }
 
-    if (!registration_successful) {
+    if (!authentication_successful) {
         return 1;
     }
 

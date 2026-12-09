@@ -56,7 +56,7 @@ bool ClientManager::isUsernameTaken(const std::string& username) const {
     return false;
 }
 
-RegistrationResult ClientManager::registerClient(SOCKET socket, const std::string& username, const sockaddr_in& address, std::shared_ptr<std::atomic<bool>> isClosed, protocol::ProtocolVersion protocolVersion) {
+RegistrationResult ClientManager::registerClient(SOCKET socket, const std::string& username, const sockaddr_in& address, std::shared_ptr<std::atomic<bool>> isClosed, protocol::ProtocolVersion protocolVersion, int64_t userId) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     // 1. Verify socket is not already registered
@@ -82,6 +82,7 @@ RegistrationResult ClientManager::registerClient(SOCKET socket, const std::strin
     ClientInfo info;
     info.socket = socket;
     info.username = username;
+    info.userId = userId;
     info.address = address;
     info.protocolVersion = protocolVersion;
     if (isClosed) {

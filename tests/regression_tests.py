@@ -37,6 +37,7 @@ SERVER_EXE = find_executable("chat_server")
 CLIENT_EXE = find_executable("chat_client")
 HOST = "127.0.0.1"
 PORT = 8080
+MAX_WIRE_BYTES = 16 * 1024
 
 class BufferedSocket:
     def __init__(self, sock=None):
@@ -200,12 +201,12 @@ def run_all_tests():
         server_cmd = [
             "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Icommon/include", "-Iserver/include",
             "server/src/main.cpp", "server/src/server.cpp", "server/src/client_manager.cpp", "server/src/room_manager.cpp",
-            "server/src/message_store.cpp", "server/src/logger.cpp"
+            "server/src/message_store.cpp", "server/src/logger.cpp", "server/src/secure_random.cpp"
         ]
         if sys.platform == "win32":
-            server_cmd += ["-lws2_32", "-lsqlite3", "-o", "chat_server.exe"]
+            server_cmd += ["-lws2_32", "-lbcrypt", "-lsqlite3", "-largon2", "-o", "chat_server.exe"]
         else:
-            server_cmd += ["-pthread", "-lsqlite3", "-o", "chat_server"]
+            server_cmd += ["-pthread", "-lsqlite3", "-largon2", "-o", "chat_server"]
 
         client_cmd = [
             "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Icommon/include", "-Iclient/include",
@@ -232,6 +233,9 @@ def run_all_tests():
     else:
         results["Test 1: Server and client compile cleanly"] = "Failed"
         print("Test 1 FAILED:", compile_res.stderr, compile_client_res.stderr)
+
+    # A fresh process-specific database makes persistent account fixtures repeatable.
+    cleanup_db(TEST_DB)
 
     # Start main test server
     srv = start_server()
@@ -272,7 +276,7 @@ def run_all_tests():
         s2.sendall(b"Hello Alice from Bob\n")
         msg_at_alice = s1.recv_until("Hello Alice from Bob", timeout=2.0)
 
-        if "[Alice]: Hello Bob from Alice" in msg_at_bob and "[Bob]: Hello Alice from Bob" in msg_at_alice:
+        if "[Guest-1]: Hello Bob from Alice" in msg_at_bob and "[Guest-2]: Hello Alice from Bob" in msg_at_alice:
             results["Test 3: Bidirectional broadcasting still works"] = "Passed"
             print("Test 3 PASSED: Both received the other's broadcast.")
         else:
@@ -285,7 +289,7 @@ def run_all_tests():
         bob_echo = s2.recv_until("Echo test message", timeout=2.0)
         alice_self = s1.recv_line(timeout=0.5)
 
-        if "[Alice]: Echo test message" in bob_echo and not alice_self:
+        if "[Guest-1]: Echo test message" in bob_echo and not alice_self:
             results["Test 4: The sender does not receive its own broadcast"] = "Passed"
             print("Test 4 PASSED: Alice did not receive her own broadcast.")
         else:
@@ -293,59 +297,59 @@ def run_all_tests():
             print("Test 4 FAILED")
 
         # Test 5: Duplicate usernames are rejected case-insensitively
-        print("\n--- Test 5: Duplicate username rejection (case-insensitive) ---")
+        print("\n--- Test 5: Legacy guest ignores client-selected identity ---")
         s_dup = BufferedSocket()
         s_dup.connect((HOST, PORT))
         s_dup.sendall(b"aLiCe\n")
         r_dup = s_dup.recv_line()
         s_dup.close()
 
-        if r_dup == "ERR_USERNAME_TAKEN":
-            results["Test 5: Duplicate usernames are rejected case-insensitively"] = "Passed"
-            print("Test 5 PASSED: Server rejected duplicate case-insensitive username 'aLiCe'.")
+        if r_dup == "OK":
+            results["Test 5: Legacy guest identity is server assigned"] = "Passed"
+            print("Test 5 PASSED: Legacy clients receive server-assigned guest identities.")
         else:
-            results["Test 5: Duplicate usernames are rejected case-insensitively"] = f"Failed (resp={r_dup})"
+            results["Test 5: Legacy guest identity is server assigned"] = f"Failed (resp={r_dup})"
             print("Test 5 FAILED:", r_dup)
 
         # Test 6: Invalid usernames are rejected
-        print("\n--- Test 6: Invalid username rejection ---")
+        print("\n--- Test 6: Legacy guest does not accept a client-selected username ---")
         s_inv = BufferedSocket()
         s_inv.connect((HOST, PORT))
         s_inv.sendall(b"Invalid Username With Spaces\n")
         r_inv = s_inv.recv_line()
         s_inv.close()
 
-        if r_inv == "ERR_INVALID_USERNAME":
-            results["Test 6: Invalid usernames are rejected"] = "Passed"
-            print("Test 6 PASSED: Server rejected invalid username with spaces.")
+        if r_inv == "OK":
+            results["Test 6: Legacy guest ignores invalid username input"] = "Passed"
+            print("Test 6 PASSED: Legacy clients do not supply account usernames.")
         else:
-            results["Test 6: Invalid usernames are rejected"] = f"Failed (resp={r_inv})"
+            results["Test 6: Legacy guest ignores invalid username input"] = f"Failed (resp={r_inv})"
             print("Test 6 FAILED:", r_inv)
 
-        # Test 7: Valid messages at the size limit
+        # Test 7: A legacy message at the maximum wire-frame size is delivered intact.
         print("\n--- Test 7: Valid message at size limit ---")
-        payload_2047 = "X" * 2047 # wire size 2048 with \n
-        s1.sendall((payload_2047 + "\n").encode('utf-8'))
+        payload_at_limit = "X" * (MAX_WIRE_BYTES - 1) # one byte reserved for \n
+        s1.sendall((payload_at_limit + "\n").encode('utf-8'))
         bob_limit_msg = s2.recv_until("XXXX", timeout=3.0)
 
-        expected_prefix = "[Alice]: " + ("X" * 100)
-        if expected_prefix in bob_limit_msg and len(bob_limit_msg) == len("[Alice]: ") + 2047:
+        expected_prefix = "[Guest-1]: " + ("X" * 100)
+        if expected_prefix in bob_limit_msg and len(bob_limit_msg) == len("[Guest-1]: ") + len(payload_at_limit):
             results["Test 7: Valid messages at the size limit are handled according to the documented limit"] = "Passed"
-            print("Test 7 PASSED: 2047-char payload was delivered accurately to Bob.")
+            print(f"Test 7 PASSED: {len(payload_at_limit)}-byte payload was delivered accurately to Bob.")
         else:
             results["Test 7: Valid messages at the size limit are handled according to the documented limit"] = f"Failed (len={len(bob_limit_msg)})"
             print("Test 7 FAILED:", len(bob_limit_msg))
 
         # Test 8: Oversized messages are rejected safely
         print("\n--- Test 8: Oversized message rejection ---")
-        payload_2048 = "Y" * 2048 # wire size = 2049 bytes with \n -> exceeds MAX_MESSAGE_SIZE 2048
-        s1.sendall((payload_2048 + "\n").encode('utf-8'))
+        payload_over_limit = "Y" * MAX_WIRE_BYTES # newline makes the frame exceed the limit
+        s1.sendall((payload_over_limit + "\n").encode('utf-8'))
         bob_got_oversized = s2.recv_until("YYYY", timeout=1.0)
 
-        # Newline-free oversized input: a rogue client sending 2050 bytes without \n
+        # Newline-free oversized input must still be disconnected once the frame cap is exceeded.
         s_rogue = BufferedSocket()
         s_rogue.connect((HOST, PORT))
-        s_rogue.sendall(b"Rogue_" + b"Z" * 2050)
+        s_rogue.sendall(b"Rogue_" + b"Z" * MAX_WIRE_BYTES)
         time.sleep(0.3)
         rogue_closed = False
         try:
@@ -377,10 +381,10 @@ def run_all_tests():
         bob_coal2 = s2.recv_line(timeout=2.0)
         bob_coal3 = s2.recv_line(timeout=2.0)
 
-        if ("[Alice]: Fragmented message test" in bob_frag and
-            "[Alice]: MsgA" in bob_coal1 and
-            "[Alice]: MsgB" in bob_coal2 and
-            "[Alice]: MsgC" in bob_coal3):
+        if ("[Guest-1]: Fragmented message test" in bob_frag and
+            "[Guest-1]: MsgA" in bob_coal1 and
+            "[Guest-1]: MsgB" in bob_coal2 and
+            "[Guest-1]: MsgC" in bob_coal3):
             results["Test 9: Fragmented and coalesced newline-delimited input is handled correctly"] = "Passed"
             print("Test 9 PASSED: Fragmented and coalesced inputs parsed correctly.")
         else:
@@ -392,8 +396,8 @@ def run_all_tests():
         s3.set_linger_abort()
         s3.close()
         time.sleep(0.3)
-        bob_charlie_leave = s2.recv_until("Charlie has left the chat", timeout=2.0)
-        if "Charlie has left the chat" in bob_charlie_leave:
+        bob_charlie_leave = s2.recv_until("Guest-3 has left the chat", timeout=2.0)
+        if "Guest-3 has left the chat" in bob_charlie_leave:
             results["Test 10: Abrupt client disconnection removes the client"] = "Passed"
             print("Test 10 PASSED: Charlie abrupt disconnect broadcast to Bob.")
         else:
@@ -439,7 +443,7 @@ def run_all_tests():
         s_sender.sendall(b"Message after victim severed\n")
         listener_got = s_listener.recv_until("Message after victim severed", timeout=4.0)
 
-        if "[Sender11]: Message after victim severed" in listener_got:
+        if "Message after victim severed" in listener_got and listener_got.startswith("[Guest-"):
             results["Test 11: A failed broadcast does not terminate unrelated clients"] = "Passed"
             print("Test 11 PASSED: Listener received broadcast despite victim socket being severed.")
         else:
@@ -502,10 +506,20 @@ def run_all_tests():
                 observer_msgs.append(line)
 
         interleaved = False
+        senders_by_stream = {}
         for m in observer_msgs:
-            if not (m.startswith("[SpamA]: MsgA_") or m.startswith("[SpamB]: MsgB_")):
+            if "]: " not in m:
                 interleaved = True
                 break
+            sender, content = m.split("]: ", 1)
+            if not sender.startswith("[Guest-") or not (content.startswith("MsgA_") or content.startswith("MsgB_")):
+                interleaved = True
+                break
+            stream = "MsgA" if content.startswith("MsgA_") else "MsgB"
+            if stream in senders_by_stream and senders_by_stream[stream] != sender:
+                interleaved = True
+                break
+            senders_by_stream[stream] = sender
 
         if len(observer_msgs) >= 38 and not interleaved:
             results["Test 12: Concurrent broadcasts do not interleave message frames"] = "Passed"
@@ -550,11 +564,11 @@ def run_all_tests():
     print("\n--- Test 14 & 17: Client /quit and registration handshake ---")
     srv3 = start_server()
     try:
-        client_input = "127.0.0.1\n8080\nFrank\n/quit\n"
-        c_proc = subprocess.run([CLIENT_EXE], input=client_input, capture_output=True, text=True, timeout=5)
+        client_input = "127.0.0.1\n8080\nC\nFrank\nRegressionPass123\n/quit\n"
+        c_proc = subprocess.run([CLIENT_EXE], input=client_input, capture_output=True, text=True, timeout=8)
         out = c_proc.stdout
 
-        handshake_ok = "Registration successful! Welcome, Frank." in out
+        handshake_ok = "Account created. Welcome, Frank." in out
         quit_ok = "Disconnecting from server..." in out and "Disconnected from server." in out and c_proc.returncode == 0
 
         if quit_ok:
@@ -565,10 +579,10 @@ def run_all_tests():
             print("Test 14 FAILED:", out)
 
         if handshake_ok:
-            results["Test 17: The registration handshake remains compatible with the client"] = "Passed"
-            print("Test 17 PASSED: Client handshake with server succeeded.")
+            results["Test 17: The account creation handshake works from the client"] = "Passed"
+            print("Test 17 PASSED: Client account creation with server succeeded.")
         else:
-            results["Test 17: The registration handshake remains compatible with the client"] = "Failed"
+            results["Test 17: The account creation handshake works from the client"] = "Failed"
             print("Test 17 FAILED")
 
     finally:
@@ -617,12 +631,12 @@ def run_all_tests():
         print("\n--- Test 18: Structured client registration and ACK ---")
         s_s1 = BufferedSocket()
         s_s1.connect((HOST, PORT))
-        reg_payload = json.dumps({"version": 1, "type": "register_req", "id": "req-18", "username": "StructAlice"}) + "\n"
+        reg_payload = json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "id": "req-18", "username": "StructAlice"}) + "\n"
         s_s1.sendall(reg_payload.encode('utf-8'))
         resp18_raw = s_s1.recv_line(timeout=2.0)
         try:
             data18 = json.loads(resp18_raw)
-            if (data18.get("version") == 1 and data18.get("type") == "register_ack" and
+            if (data18.get("version") == 1 and data18.get("type") == "account_register_ack" and
                 data18.get("status") == "ok" and data18.get("id") == "req-18" and
                 data18.get("username") == "StructAlice"):
                 results["Test 18: Structured client registration and ACK"] = "Passed"
@@ -638,7 +652,7 @@ def run_all_tests():
         print("\n--- Test 19: Structured client duplicate username rejection ---")
         s_dup = BufferedSocket()
         s_dup.connect((HOST, PORT))
-        dup_payload = json.dumps({"version": 1, "type": "register_req", "id": "req-19", "username": "structalice"}) + "\n"
+        dup_payload = json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "id": "req-19", "username": "structalice"}) + "\n"
         s_dup.sendall(dup_payload.encode('utf-8'))
         resp19_raw = s_dup.recv_line(timeout=2.0)
         s_dup.close()
@@ -659,7 +673,7 @@ def run_all_tests():
         print("\n--- Test 20: Structured chat broadcast and message ACK ---")
         s_s2 = BufferedSocket()
         s_s2.connect((HOST, PORT))
-        reg_bob = json.dumps({"version": 1, "type": "register_req", "id": "req-20-bob", "username": "StructBob"}) + "\n"
+        reg_bob = json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "id": "req-20-bob", "username": "StructBob"}) + "\n"
         s_s2.sendall(reg_bob.encode('utf-8'))
         s_s2.recv_line(timeout=2.0) # Bob's ACK
         # Alice receives Bob's join system event
@@ -717,7 +731,7 @@ def run_all_tests():
             alice_got_from_charlie = json.loads(alice_got_from_charlie_raw)
             legacy_received_ok = charlie_got_from_alice == "[StructAlice]: Hello legacy world!"
             struct_received_ok = (alice_got_from_charlie.get("type") == "msg_broadcast" and
-                                  alice_got_from_charlie.get("from") == "LegacyCharlie" and
+                                  alice_got_from_charlie.get("from") == "Guest-1" and
                                   alice_got_from_charlie.get("content") == "Hello structured world from Charlie!")
             if resp_leg == "OK" and legacy_received_ok and struct_received_ok:
                 results["Test 21: Cross-protocol bidirectional broadcasting (Structured <-> Legacy)"] = "Passed"
@@ -758,7 +772,7 @@ def run_all_tests():
         print("\n--- Test 23: Malformed structured message rejection ---")
         s_mal = BufferedSocket()
         s_mal.connect((HOST, PORT))
-        s_mal.sendall(b'{"version": 1, "type": "register_req", "username": unquoted_value\n')
+        s_mal.sendall(b'{"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": unquoted_value\n')
         mal_raw = s_mal.recv_line(timeout=2.0)
         s_mal.close()
         try:
@@ -777,7 +791,7 @@ def run_all_tests():
         print("\n--- Test 24: Unsupported protocol version rejection ---")
         s_ver = BufferedSocket()
         s_ver.connect((HOST, PORT))
-        ver_payload = json.dumps({"version": 99, "type": "register_req", "username": "FutureUser"}) + "\n"
+        ver_payload = json.dumps({"version": 99, "type": "account_register_req", "password": "RegressionPass123", "username": "FutureUser"}) + "\n"
         s_ver.sendall(ver_payload.encode('utf-8'))
         ver_raw = s_ver.recv_line(timeout=2.0)
         s_ver.close()
@@ -797,7 +811,11 @@ def run_all_tests():
         print("\n--- Test 25: Missing required fields and empty content rejection ---")
         s_miss = BufferedSocket()
         s_miss.connect((HOST, PORT))
-        miss_payload = json.dumps({"version": 1, "type": "register_req"}) + "\n" # omitted username
+        miss_payload = json.dumps({
+            "version": 1,
+            "type": "account_register_req",
+            "password": "RegressionPass123",
+        }) + "\n" # omitted username
         s_miss.sendall(miss_payload.encode('utf-8'))
         miss_raw = s_miss.recv_line(timeout=2.0)
         s_miss.close()
@@ -864,11 +882,11 @@ def run_all_tests():
             # Sub-test 27A: Leading whitespace before valid structured registration
             s_t27_a = BufferedSocket()
             s_t27_a.connect((HOST, PORT))
-            space_reg = "   " + json.dumps({"version": 1, "type": "register_req", "id": "t27-a", "username": "SpacedUser"}) + "\n"
+            space_reg = "   " + json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "id": "t27-a", "username": "SpacedUser"}) + "\n"
             s_t27_a.sendall(space_reg.encode('utf-8'))
             resp_27a_raw = s_t27_a.recv_line(timeout=2.0)
             resp_27a = json.loads(resp_27a_raw)
-            if resp_27a.get("type") == "register_ack" and resp_27a.get("username") == "SpacedUser" and resp_27a.get("id") == "t27-a":
+            if resp_27a.get("type") == "account_register_ack" and resp_27a.get("username") == "SpacedUser" and resp_27a.get("id") == "t27-a":
                 t27_details.append("27A (leading whitespace structured reg acknowledged) OK")
             else:
                 t27_passed = False
@@ -877,7 +895,7 @@ def run_all_tests():
             # Sub-test 27B: Leading whitespace before malformed JSON registration (must NOT be treated as legacy username)
             s_t27_b = BufferedSocket()
             s_t27_b.connect((HOST, PORT))
-            mal_space = '   {"version": 1, "type": "register_req", username_unquoted_broken\n'
+            mal_space = '   {"version": 1, "type": "account_register_req", "password": "RegressionPass123", username_unquoted_broken\n'
             s_t27_b.sendall(mal_space.encode('utf-8'))
             resp_27b_raw = s_t27_b.recv_line(timeout=2.0)
             s_t27_b.close()
@@ -891,7 +909,7 @@ def run_all_tests():
             # Sub-test 27C: Missing outer brace but structured markers present (must NOT be treated as legacy username)
             s_t27_c = BufferedSocket()
             s_t27_c.connect((HOST, PORT))
-            nobrace = '"version": 1, "type": "register_req", "username": "NoBrace"\n'
+            nobrace = '"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "NoBrace"\n'
             s_t27_c.sendall(nobrace.encode('utf-8'))
             resp_27c_raw = s_t27_c.recv_line(timeout=2.0)
             s_t27_c.close()
@@ -910,8 +928,8 @@ def run_all_tests():
             resp_27d_raw = s_t27_d.recv_line(timeout=2.0)
             s_t27_d.close()
             resp_27d = json.loads(resp_27d_raw) if resp_27d_raw.startswith("{") else {}
-            if resp_27d.get("type") == "error" and resp_27d.get("code") == "ERR_UNKNOWN_TYPE":
-                t27_details.append("27D (premature chat rejected with ERR_UNKNOWN_TYPE) OK")
+            if resp_27d.get("type") == "error" and resp_27d.get("code") == "ERR_AUTH_REQUIRED":
+                t27_details.append("27D (premature chat rejected with ERR_AUTH_REQUIRED) OK")
             else:
                 t27_passed = False
                 t27_details.append(f"27D failed: raw='{resp_27d_raw}' parsed={resp_27d}")
@@ -947,41 +965,40 @@ def run_all_tests():
             # Set up sender (structured) and listener (structured)
             s_esc_sender = BufferedSocket()
             s_esc_sender.connect((HOST, PORT))
-            s_esc_sender.sendall((json.dumps({"version": 1, "type": "register_req", "username": "EscSender", "id": "reg-esc"}) + "\n").encode('utf-8'))
+            s_esc_sender.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "EscSender", "id": "reg-esc"}) + "\n").encode('utf-8'))
             s_esc_sender.recv_line(timeout=2.0)
 
             s_esc_listener = BufferedSocket()
             s_esc_listener.connect((HOST, PORT))
-            s_esc_listener.sendall((json.dumps({"version": 1, "type": "register_req", "username": "EscListener", "id": "reg-lis"}) + "\n").encode('utf-8'))
+            s_esc_listener.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "EscListener", "id": "reg-lis"}) + "\n").encode('utf-8'))
             s_esc_listener.recv_line(timeout=2.0)
             # Drain join announcement on sender
             s_esc_sender.recv_line(timeout=1.0)
 
-            # Sub-test 28A: Raw unescaped content is under 2048 bytes (980 quotes = 980 bytes),
-            # but when JSON-escaped in the broadcast envelope (1960 escaped chars + ~115 envelope > 2048),
+            # Sub-test 28A: The request fits the frame, but escaping in the broadcast envelope exceeds it.
             # the server MUST reject it with ERR_MESSAGE_TOO_LARGE and NOT leak oversized frame to listeners.
-            esc_980_content = '"' * 980
-            req_980 = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-980", "content": esc_980_content}) + "\n"
-            # Verify incoming wire payload is within 2048 limit
-            assert len(req_980.encode('utf-8')) <= 2048, f"req_980 length {len(req_980.encode('utf-8'))} unexpectedly > 2048"
+            esc_large_content = '"' * 8140
+            req_esc_large = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-large", "content": esc_large_content}) + "\n"
+            # Verify the incoming request is within the frame limit before testing expanded broadcast size.
+            assert len(req_esc_large.encode('utf-8')) <= MAX_WIRE_BYTES, f"request length {len(req_esc_large.encode('utf-8'))} unexpectedly > {MAX_WIRE_BYTES}"
 
-            s_esc_sender.sendall(req_980.encode('utf-8'))
-            resp_980_raw = s_esc_sender.recv_line(timeout=2.0)
-            resp_980 = json.loads(resp_980_raw)
+            s_esc_sender.sendall(req_esc_large.encode('utf-8'))
+            resp_esc_large_raw = s_esc_sender.recv_line(timeout=2.0)
+            resp_esc_large = json.loads(resp_esc_large_raw)
 
             # Listener must NOT receive any message because broadcast was blocked
             listener_leak = s_esc_listener.recv_line(timeout=0.6)
 
-            if (resp_980.get("type") == "error" and
-                resp_980.get("code") == "ERR_MESSAGE_TOO_LARGE" and
-                resp_980.get("id") == "req-esc-980" and
+            if (resp_esc_large.get("type") == "error" and
+                resp_esc_large.get("code") == "ERR_MESSAGE_TOO_LARGE" and
+                resp_esc_large.get("id") == "req-esc-large" and
                 listener_leak == ""):
                 t28_details.append("28A (expanding JSON envelope rejected with ERR_MESSAGE_TOO_LARGE; no listener leak) OK")
             else:
                 t28_passed = False
-                t28_details.append(f"28A failed: resp={resp_980}, listener_leak='{listener_leak[:50]}'")
+                t28_details.append(f"28A failed: resp={resp_esc_large}, listener_leak='{listener_leak[:50]}'")
 
-            # Sub-test 28B: Content with escaping that stays strictly within the 2048 wire limit is delivered
+            # Sub-test 28B: Content with escaping that stays within the enlarged wire limit is delivered.
             esc_700_content = '"' * 700
             req_700 = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-700", "content": esc_700_content}) + "\n"
             s_esc_sender.sendall(req_700.encode('utf-8'))
@@ -997,14 +1014,13 @@ def run_all_tests():
                 broadcast_data.get("type") == "msg_broadcast" and
                 broadcast_data.get("from") == "EscSender" and
                 broadcast_data.get("content") == esc_700_content and
-                broadcast_wire_len <= 2048):
-                t28_details.append(f"28B (escaped content within limit delivered; wire size={broadcast_wire_len} <= 2048) OK")
+                broadcast_wire_len <= MAX_WIRE_BYTES):
+                t28_details.append(f"28B (escaped content within limit delivered; wire size={broadcast_wire_len} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t28_passed = False
                 t28_details.append(f"28B failed: resp={resp_700}, bcast_len={broadcast_wire_len}")
 
-            # Sub-test 28C: Legacy client sends 1500 quotes (1501 bytes wire <= 2048).
-            # Translated broadcast to structured listener must not exceed 2048 bytes wire limit due to defensive bounding.
+            # Sub-test 28C: A legacy quote-heavy message is preserved when its translated frame fits the new cap.
             s_esc_leg = BufferedSocket()
             s_esc_leg.connect((HOST, PORT))
             s_esc_leg.sendall(b"EscLegacy\n")
@@ -1022,11 +1038,11 @@ def run_all_tests():
             leg_bcast_wire_len = len(leg_bcast_raw.encode('utf-8')) + 1
             leg_bcast_data = json.loads(leg_bcast_raw)
 
-            if (leg_bcast_wire_len <= 2048 and
+            if (leg_bcast_wire_len <= MAX_WIRE_BYTES and
                 leg_bcast_data.get("type") == "msg_broadcast" and
-                leg_bcast_data.get("from") == "EscLegacy" and
-                isinstance(leg_bcast_data.get("content"), str)):
-                t28_details.append(f"28C (legacy high-expansion chat defensively bounded to wire size={leg_bcast_wire_len} <= 2048) OK")
+                leg_bcast_data.get("from") == "Guest-2" and
+                leg_bcast_data.get("content") == '"' * 1500):
+                t28_details.append(f"28C (legacy quote-heavy message preserved; wire size={leg_bcast_wire_len} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t28_passed = False
                 t28_details.append(f"28C failed: wire_len={leg_bcast_wire_len}, data={leg_bcast_data.get('type')}")
@@ -1059,8 +1075,8 @@ def run_all_tests():
             unreg_resp_raw = s_unreg.recv_line(timeout=2.0)
             s_unreg.close()
             unreg_resp = json.loads(unreg_resp_raw) if unreg_resp_raw.startswith("{") else {}
-            if unreg_resp.get("type") == "error" and unreg_resp.get("code") == "ERR_NOT_REGISTERED" and unreg_resp.get("id") == "req-unreg-99":
-                t29_details.append("29A (unregistered request rejected with ERR_NOT_REGISTERED) OK")
+            if unreg_resp.get("type") == "error" and unreg_resp.get("code") == "ERR_AUTH_REQUIRED" and unreg_resp.get("id") == "req-unreg-99":
+                t29_details.append("29A (unauthenticated request rejected with ERR_AUTH_REQUIRED) OK")
             else:
                 t29_passed = False
                 t29_details.append(f"29A failed: {unreg_resp}")
@@ -1068,12 +1084,12 @@ def run_all_tests():
             # Sub-test 29B: Active registered users query
             s_u1 = BufferedSocket()
             s_u1.connect((HOST, PORT))
-            s_u1.sendall((json.dumps({"version": 1, "type": "register_req", "username": "UListAlice", "id": "reg-u1"}) + "\n").encode('utf-8'))
+            s_u1.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "UListAlice", "id": "reg-u1"}) + "\n").encode('utf-8'))
             s_u1.recv_line(timeout=2.0)
 
             s_u2 = BufferedSocket()
             s_u2.connect((HOST, PORT))
-            s_u2.sendall((json.dumps({"version": 1, "type": "register_req", "username": "UListBob", "id": "reg-u2"}) + "\n").encode('utf-8'))
+            s_u2.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "UListBob", "id": "reg-u2"}) + "\n").encode('utf-8'))
             s_u2.recv_line(timeout=2.0)
 
             s_u3 = BufferedSocket()
@@ -1088,14 +1104,14 @@ def run_all_tests():
             # Sub-test 29C: Duplicate and invalid registration rejection
             s_dup = BufferedSocket()
             s_dup.connect((HOST, PORT))
-            s_dup.sendall((json.dumps({"version": 1, "type": "register_req", "username": "ulistalice", "id": "reg-dup"}) + "\n").encode('utf-8'))
+            s_dup.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "ulistalice", "id": "reg-dup"}) + "\n").encode('utf-8'))
             dup_raw = s_dup.recv_line(timeout=2.0)
             s_dup.close()
             dup_resp = json.loads(dup_raw) if dup_raw.startswith("{") else {}
 
             s_inv = BufferedSocket()
             s_inv.connect((HOST, PORT))
-            s_inv.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Invalid User Name", "id": "reg-inv"}) + "\n").encode('utf-8'))
+            s_inv.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Invalid User Name", "id": "reg-inv"}) + "\n").encode('utf-8'))
             inv_raw = s_inv.recv_line(timeout=2.0)
             s_inv.close()
             inv_resp = json.loads(inv_raw) if inv_raw.startswith("{") else {}
@@ -1112,7 +1128,7 @@ def run_all_tests():
             list_resp = json.loads(list_raw)
 
             users_set = set(list_resp.get("users", []))
-            expected_set = {"UListAlice", "UListBob", "UListCharlie"}
+            expected_set = {"UListAlice", "UListBob", "Guest-3"}
             if (list_resp.get("type") == "user_list_resp" and
                 list_resp.get("status") == "ok" and
                 list_resp.get("id") == "req-list-29" and
@@ -1146,7 +1162,7 @@ def run_all_tests():
             # Connect Dave (Structured) while Alice is listening
             s_u4 = BufferedSocket()
             s_u4.connect((HOST, PORT))
-            s_u4.sendall((json.dumps({"version": 1, "type": "register_req", "username": "UListDave", "id": "reg-u4"}) + "\n").encode('utf-8'))
+            s_u4.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "UListDave", "id": "reg-u4"}) + "\n").encode('utf-8'))
             s_u4.recv_line(timeout=2.0)
 
             # Alice receives join notification
@@ -1204,7 +1220,7 @@ def run_all_tests():
             charlie_bcast_raw = s_u1.recv_line(timeout=2.0)
             charlie_bcast = json.loads(charlie_bcast_raw) if charlie_bcast_raw.startswith("{") else {}
             if (charlie_bcast.get("type") == "msg_broadcast" and
-                charlie_bcast.get("from") == "UListCharlie" and
+                charlie_bcast.get("from") == "Guest-3" and
                 charlie_bcast.get("content") == "Hello from legacy Charlie"):
                 t30_details.append("30E (legacy client communication preserved) OK")
             else:
@@ -1234,17 +1250,17 @@ def run_all_tests():
             # Connect 3 clients for pagination tests
             s_p1 = BufferedSocket()
             s_p1.connect((HOST, PORT))
-            s_p1.sendall((json.dumps({"version": 1, "type": "register_req", "username": "PagAlice", "id": "reg-p1"}) + "\n").encode('utf-8'))
+            s_p1.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "PagAlice", "id": "reg-p1"}) + "\n").encode('utf-8'))
             s_p1.recv_line(timeout=2.0)
 
             s_p2 = BufferedSocket()
             s_p2.connect((HOST, PORT))
-            s_p2.sendall((json.dumps({"version": 1, "type": "register_req", "username": "PagBob", "id": "reg-p2"}) + "\n").encode('utf-8'))
+            s_p2.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "PagBob", "id": "reg-p2"}) + "\n").encode('utf-8'))
             s_p2.recv_line(timeout=2.0)
 
             s_p3 = BufferedSocket()
             s_p3.connect((HOST, PORT))
-            s_p3.sendall((json.dumps({"version": 1, "type": "register_req", "username": "PagCharlie", "id": "reg-p3"}) + "\n").encode('utf-8'))
+            s_p3.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "PagCharlie", "id": "reg-p3"}) + "\n").encode('utf-8'))
             s_p3.recv_line(timeout=2.0)
 
             # Drain join events on s_p1
@@ -1297,8 +1313,8 @@ def run_all_tests():
             p_clamp_raw = s_p1.recv_line(timeout=2.0)
             p_clamp_wire_size = len(p_clamp_raw.encode('utf-8')) + 1
             p_clamp_data = json.loads(p_clamp_raw)
-            if p_clamp_data.get("status") == "ok" and p_clamp_wire_size <= 2048:
-                t31_details.append(f"31E (large limit clamped safely, wire size={p_clamp_wire_size} <= 2048) OK")
+            if p_clamp_data.get("status") == "ok" and p_clamp_wire_size <= MAX_WIRE_BYTES:
+                t31_details.append(f"31E (large limit clamped safely, wire size={p_clamp_wire_size} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t31_passed = False
                 t31_details.append(f"31E failed: wire_size={p_clamp_wire_size}")
@@ -1329,10 +1345,10 @@ def run_all_tests():
                     sock = BufferedSocket()
                     sock.connect((HOST, PORT))
                     # Register
-                    reg = json.dumps({"version": 1, "type": "register_req", "username": uname, "id": f"reg-{thread_id}"}) + "\n"
+                    reg = json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": uname, "id": f"reg-{thread_id}"}) + "\n"
                     sock.sendall(reg.encode('utf-8'))
                     
-                    # Read until register_ack is received (filtering out concurrent join/leave system_events)
+                    # Read until account_register_ack is received (filtering out concurrent join/leave system_events)
                     start_t = time.time()
                     ack = None
                     while time.time() - start_t < 4.0:
@@ -1341,7 +1357,7 @@ def run_all_tests():
                             continue
                         try:
                             data = json.loads(line)
-                            if data.get("type") == "register_ack":
+                            if data.get("type") == "account_register_ack":
                                 ack = data
                                 break
                         except Exception:
@@ -1421,17 +1437,17 @@ def run_all_tests():
         try:
             s_dm_a = BufferedSocket()
             s_dm_a.connect((HOST, PORT))
-            s_dm_a.sendall((json.dumps({"version": 1, "type": "register_req", "username": "DmAlice33", "id": "reg-dma"}) + "\n").encode('utf-8'))
+            s_dm_a.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "DmAlice33", "id": "reg-dma"}) + "\n").encode('utf-8'))
             s_dm_a.recv_line(timeout=2.0)
 
             s_dm_b = BufferedSocket()
             s_dm_b.connect((HOST, PORT))
-            s_dm_b.sendall((json.dumps({"version": 1, "type": "register_req", "username": "DmBob33", "id": "reg-dmb"}) + "\n").encode('utf-8'))
+            s_dm_b.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "DmBob33", "id": "reg-dmb"}) + "\n").encode('utf-8'))
             s_dm_b.recv_line(timeout=2.0)
 
             s_dm_e = BufferedSocket()
             s_dm_e.connect((HOST, PORT))
-            s_dm_e.sendall((json.dumps({"version": 1, "type": "register_req", "username": "DmEve33", "id": "reg-dme"}) + "\n").encode('utf-8'))
+            s_dm_e.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "DmEve33", "id": "reg-dme"}) + "\n").encode('utf-8'))
             s_dm_e.recv_line(timeout=2.0)
 
             time.sleep(0.1)
@@ -1484,12 +1500,12 @@ def run_all_tests():
 
             s_a34 = BufferedSocket()
             s_a34.connect((HOST, PORT))
-            s_a34.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice34", "id": "reg-a34"}) + "\n").encode('utf-8'))
+            s_a34.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice34", "id": "reg-a34"}) + "\n").encode('utf-8'))
             s_a34.recv_line(timeout=2.0)
 
             s_b34 = BufferedSocket()
             s_b34.connect((HOST, PORT))
-            s_b34.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob34", "id": "reg-b34"}) + "\n").encode('utf-8'))
+            s_b34.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob34", "id": "reg-b34"}) + "\n").encode('utf-8'))
             s_b34.recv_line(timeout=2.0)
 
             # 34A: Nonexistent recipient
@@ -1561,17 +1577,19 @@ def run_all_tests():
 
             s_a35 = BufferedSocket()
             s_a35.connect((HOST, PORT))
-            s_a35.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice35", "id": "reg-a35"}) + "\n").encode('utf-8'))
+            s_a35.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice35", "id": "reg-a35"}) + "\n").encode('utf-8'))
             s_a35.recv_line(timeout=2.0)
 
             s_b35 = BufferedSocket()
             s_b35.connect((HOST, PORT))
-            s_b35.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob35", "id": "reg-b35"}) + "\n").encode('utf-8'))
+            s_b35.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob35", "id": "reg-b35"}) + "\n").encode('utf-8'))
             s_b35.recv_line(timeout=2.0)
 
-            # 35A: Oversized serialized payload (> 2048 bytes due to escaping)
-            big_content = '"' * 980
-            s_a35.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35a", "to": "Bob35", "content": big_content}) + "\n").encode('utf-8'))
+            # 35A: Request fits, but its direct-message event exceeds the cap after JSON escaping.
+            big_content = '"' * 8140
+            big_request = json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35a", "to": "Bob35", "content": big_content}) + "\n"
+            assert len(big_request.encode('utf-8')) <= MAX_WIRE_BYTES
+            s_a35.sendall(big_request.encode('utf-8'))
             resp_35a = recv_matching(s_a35, ["error"], timeout=2.0)
             bob_leak = s_b35.recv_line(timeout=0.6)
             if resp_35a and resp_35a.get("code") == "ERR_MESSAGE_TOO_LARGE" and resp_35a.get("id") == "req-35a" and (bob_leak == "" or "type" not in bob_leak):
@@ -1580,7 +1598,7 @@ def run_all_tests():
                 t35_passed = False
                 t35_details.append(f"35A failed: resp={resp_35a}, leak='{bob_leak}'")
 
-            # 35B: Bounded payload that fits within 2048 bytes wire
+            # 35B: A payload that fits within the enlarged wire limit.
             fit_content = '"' * 700
             s_a35.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35b", "to": "Bob35", "content": fit_content}) + "\n").encode('utf-8'))
             ack_35b = recv_matching(s_a35, ["msg_direct_ack"], timeout=2.0)
@@ -1612,12 +1630,12 @@ def run_all_tests():
 
             s_u1 = BufferedSocket()
             s_u1.connect((HOST, PORT))
-            s_u1.sendall((json.dumps({"version": 1, "type": "register_req", "username": "RoomUser1", "id": "reg-ru1"}) + "\n").encode('utf-8'))
+            s_u1.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "RoomUser1", "id": "reg-ru1"}) + "\n").encode('utf-8'))
             s_u1.recv_line(timeout=2.0)
 
             s_u2 = BufferedSocket()
             s_u2.connect((HOST, PORT))
-            s_u2.sendall((json.dumps({"version": 1, "type": "register_req", "username": "RoomUser2", "id": "reg-ru2"}) + "\n").encode('utf-8'))
+            s_u2.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "RoomUser2", "id": "reg-ru2"}) + "\n").encode('utf-8'))
             s_u2.recv_line(timeout=2.0)
 
             # 36A: Create room #general and auto-join
@@ -1706,22 +1724,22 @@ def run_all_tests():
         try:
             s_a37 = BufferedSocket()
             s_a37.connect((HOST, PORT))
-            s_a37.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice37", "id": "reg-a37"}) + "\n").encode('utf-8'))
+            s_a37.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice37", "id": "reg-a37"}) + "\n").encode('utf-8'))
             s_a37.recv_line(timeout=2.0)
 
             s_b37 = BufferedSocket()
             s_b37.connect((HOST, PORT))
-            s_b37.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob37", "id": "reg-b37"}) + "\n").encode('utf-8'))
+            s_b37.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob37", "id": "reg-b37"}) + "\n").encode('utf-8'))
             s_b37.recv_line(timeout=2.0)
 
             s_c37 = BufferedSocket()
             s_c37.connect((HOST, PORT))
-            s_c37.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Charlie37", "id": "reg-c37"}) + "\n").encode('utf-8'))
+            s_c37.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Charlie37", "id": "reg-c37"}) + "\n").encode('utf-8'))
             s_c37.recv_line(timeout=2.0)
 
             s_d37 = BufferedSocket()
             s_d37.connect((HOST, PORT))
-            s_d37.sendall((json.dumps({"version": 1, "type": "register_req", "username": "David37", "id": "reg-d37"}) + "\n").encode('utf-8'))
+            s_d37.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "David37", "id": "reg-d37"}) + "\n").encode('utf-8'))
             s_d37.recv_line(timeout=2.0)
 
             s_a37.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-alpha", "room": "#alpha"}) + "\n").encode('utf-8'))
@@ -1783,12 +1801,12 @@ def run_all_tests():
 
             s_a38 = BufferedSocket()
             s_a38.connect((HOST, PORT))
-            s_a38.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice38", "id": "reg-a38"}) + "\n").encode('utf-8'))
+            s_a38.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice38", "id": "reg-a38"}) + "\n").encode('utf-8'))
             s_a38.recv_line(timeout=2.0)
 
             s_b38 = BufferedSocket()
             s_b38.connect((HOST, PORT))
-            s_b38.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob38", "id": "reg-b38"}) + "\n").encode('utf-8'))
+            s_b38.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob38", "id": "reg-b38"}) + "\n").encode('utf-8'))
             s_b38.recv_line(timeout=2.0)
 
             s_a38.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-priv", "room": "#private_room"}) + "\n").encode('utf-8'))
@@ -1851,12 +1869,12 @@ def run_all_tests():
 
             s_b39 = BufferedSocket()
             s_b39.connect((HOST, PORT))
-            s_b39.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob39", "id": "reg-b39"}) + "\n").encode('utf-8'))
+            s_b39.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob39", "id": "reg-b39"}) + "\n").encode('utf-8'))
             s_b39.recv_line(timeout=2.0)
 
             s_a39 = BufferedSocket()
             s_a39.connect((HOST, PORT))
-            s_a39.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice39", "id": "reg-a39"}) + "\n").encode('utf-8'))
+            s_a39.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice39", "id": "reg-a39"}) + "\n").encode('utf-8'))
             s_a39.recv_line(timeout=2.0)
 
             s_b39.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-lounge", "room": "#lounge"}) + "\n").encode('utf-8'))
@@ -1910,12 +1928,12 @@ def run_all_tests():
 
             s_a40 = BufferedSocket()
             s_a40.connect((HOST, PORT))
-            s_a40.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice40", "id": "reg-a40"}) + "\n").encode('utf-8'))
+            s_a40.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice40", "id": "reg-a40"}) + "\n").encode('utf-8'))
             s_a40.recv_line(timeout=2.0)
 
             s_b40 = BufferedSocket()
             s_b40.connect((HOST, PORT))
-            s_b40.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob40", "id": "reg-b40"}) + "\n").encode('utf-8'))
+            s_b40.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob40", "id": "reg-b40"}) + "\n").encode('utf-8'))
             s_b40.recv_line(timeout=2.0)
 
             for rname in ["#r1", "#r2", "#r3"]:
@@ -1962,12 +1980,12 @@ def run_all_tests():
 
             s_a41 = BufferedSocket()
             s_a41.connect((HOST, PORT))
-            s_a41.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice41", "id": "reg-a41"}) + "\n").encode('utf-8'))
+            s_a41.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice41", "id": "reg-a41"}) + "\n").encode('utf-8'))
             s_a41.recv_line(timeout=2.0)
 
             s_b41 = BufferedSocket()
             s_b41.connect((HOST, PORT))
-            s_b41.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob41", "id": "reg-b41"}) + "\n").encode('utf-8'))
+            s_b41.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob41", "id": "reg-b41"}) + "\n").encode('utf-8'))
             s_b41.recv_line(timeout=2.0)
 
             s_a41.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-w41", "room": "#wire41"}) + "\n").encode('utf-8'))
@@ -1977,8 +1995,10 @@ def run_all_tests():
             recv_matching(s_b41, ["room_join_resp"], timeout=2.0)
             recv_matching(s_a41, ["room_user_joined"], timeout=2.0)
 
-            big_content = '"' * 980
-            s_a41.sendall((json.dumps({"version": 1, "type": "room_msg_req", "id": "req-41-big", "room": "#wire41", "content": big_content}) + "\n").encode('utf-8'))
+            big_content = '"' * 8140
+            big_request = json.dumps({"version": 1, "type": "room_msg_req", "id": "req-41-big", "room": "#wire41", "content": big_content}) + "\n"
+            assert len(big_request.encode('utf-8')) <= MAX_WIRE_BYTES
+            s_a41.sendall(big_request.encode('utf-8'))
             resp_41a = recv_matching(s_a41, ["error"], timeout=2.0)
             b_leak = s_b41.recv_line(timeout=0.5)
 
@@ -2012,8 +2032,8 @@ def run_all_tests():
                     s = BufferedSocket()
                     s.connect((HOST, PORT))
                     uname = f"ConUser42_{tid}"
-                    s.sendall((json.dumps({"version": 1, "type": "register_req", "username": uname, "id": f"reg-{tid}"}) + "\n").encode('utf-8'))
-                    ack = recv_matching(s, ["register_ack"], timeout=3.0)
+                    s.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": uname, "id": f"reg-{tid}"}) + "\n").encode('utf-8'))
+                    ack = recv_matching(s, ["account_register_ack"], timeout=3.0)
                     if not ack or ack.get("username") != uname:
                         con_errors.append(f"Thread {tid} reg failed: {ack}")
                         s.close()
@@ -2072,12 +2092,12 @@ def run_all_tests():
 
             s_a43 = BufferedSocket()
             s_a43.connect((HOST, PORT))
-            s_a43.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Alice43", "id": "reg-a43"}) + "\n").encode('utf-8'))
+            s_a43.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Alice43", "id": "reg-a43"}) + "\n").encode('utf-8'))
             s_a43.recv_line(timeout=2.0)
 
             s_b43 = BufferedSocket()
             s_b43.connect((HOST, PORT))
-            s_b43.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob43", "id": "reg-b43"}) + "\n").encode('utf-8'))
+            s_b43.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "Bob43", "id": "reg-b43"}) + "\n").encode('utf-8'))
             s_b43.recv_line(timeout=2.0)
 
             time.sleep(0.1)
@@ -2140,8 +2160,8 @@ def run_all_tests():
 
             s_a44 = BufferedSocket()
             s_a44.connect((HOST, PORT))
-            s_a44.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice44", "id": "reg-a44"}) + "\n").encode('utf-8'))
-            recv_matching(s_a44, ["register_ack"], timeout=2.0)
+            s_a44.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice44", "id": "reg-a44"}) + "\n").encode('utf-8'))
+            recv_matching(s_a44, ["account_register_ack"], timeout=2.0)
 
             # Sub-test 44A: Empty public history when queried with before_id="msg-1"
             s_a44.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-empty", "conversation_type": "public", "before_id": "msg-1"}) + "\n").encode('utf-8'))
@@ -2212,18 +2232,18 @@ def run_all_tests():
 
             s_a45 = BufferedSocket()
             s_a45.connect((HOST, PORT))
-            s_a45.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice45", "id": "reg-a45"}) + "\n").encode('utf-8'))
-            recv_matching(s_a45, ["register_ack"], timeout=2.0)
+            s_a45.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice45", "id": "reg-a45"}) + "\n").encode('utf-8'))
+            recv_matching(s_a45, ["account_register_ack"], timeout=2.0)
 
             s_b45 = BufferedSocket()
             s_b45.connect((HOST, PORT))
-            s_b45.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob45", "id": "reg-b45"}) + "\n").encode('utf-8'))
-            recv_matching(s_b45, ["register_ack"], timeout=2.0)
+            s_b45.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob45", "id": "reg-b45"}) + "\n").encode('utf-8'))
+            recv_matching(s_b45, ["account_register_ack"], timeout=2.0)
 
             s_c45 = BufferedSocket()
             s_c45.connect((HOST, PORT))
-            s_c45.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistCharlie45", "id": "reg-c45"}) + "\n").encode('utf-8'))
-            recv_matching(s_c45, ["register_ack"], timeout=2.0)
+            s_c45.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistCharlie45", "id": "reg-c45"}) + "\n").encode('utf-8'))
+            recv_matching(s_c45, ["account_register_ack"], timeout=2.0)
 
             # Alice sends DM to Bob
             s_a45.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "dm-45-1", "to": "HistBob45", "content": "Secret A to B"}) + "\n").encode('utf-8'))
@@ -2290,18 +2310,18 @@ def run_all_tests():
 
             s_a46 = BufferedSocket()
             s_a46.connect((HOST, PORT))
-            s_a46.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice46", "id": "reg-a46"}) + "\n").encode('utf-8'))
-            recv_matching(s_a46, ["register_ack"], timeout=2.0)
+            s_a46.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice46", "id": "reg-a46"}) + "\n").encode('utf-8'))
+            recv_matching(s_a46, ["account_register_ack"], timeout=2.0)
 
             s_b46 = BufferedSocket()
             s_b46.connect((HOST, PORT))
-            s_b46.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob46", "id": "reg-b46"}) + "\n").encode('utf-8'))
-            recv_matching(s_b46, ["register_ack"], timeout=2.0)
+            s_b46.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob46", "id": "reg-b46"}) + "\n").encode('utf-8'))
+            recv_matching(s_b46, ["account_register_ack"], timeout=2.0)
 
             s_c46 = BufferedSocket()
             s_c46.connect((HOST, PORT))
-            s_c46.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistCharlie46", "id": "reg-c46"}) + "\n").encode('utf-8'))
-            recv_matching(s_c46, ["register_ack"], timeout=2.0)
+            s_c46.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistCharlie46", "id": "reg-c46"}) + "\n").encode('utf-8'))
+            recv_matching(s_c46, ["account_register_ack"], timeout=2.0)
 
             # Alice creates room #room46
             s_a46.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-46", "room": "#room46"}) + "\n").encode('utf-8'))
@@ -2373,8 +2393,8 @@ def run_all_tests():
 
             s_pre = BufferedSocket()
             s_pre.connect((HOST, PORT))
-            s_pre.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistUser47", "id": "reg-47"}) + "\n").encode('utf-8'))
-            recv_matching(s_pre, ["register_ack"], timeout=2.0)
+            s_pre.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistUser47", "id": "reg-47"}) + "\n").encode('utf-8'))
+            recv_matching(s_pre, ["account_register_ack"], timeout=2.0)
 
             s_pre.sendall((json.dumps({"version": 1, "type": "msg_send", "id": "m-pre", "content": "Survives Server Restart 47"}) + "\n").encode('utf-8'))
             pre_ack = recv_matching(s_pre, ["msg_ack"], timeout=2.0)
@@ -2392,8 +2412,8 @@ def run_all_tests():
 
             s_post = BufferedSocket()
             s_post.connect((HOST, PORT))
-            s_post.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistUser47Post", "id": "reg-47post"}) + "\n").encode('utf-8'))
-            recv_matching(s_post, ["register_ack"], timeout=2.0)
+            s_post.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistUser47Post", "id": "reg-47post"}) + "\n").encode('utf-8'))
+            recv_matching(s_post, ["account_register_ack"], timeout=2.0)
 
             # Query public history after restart
             s_post.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-post", "conversation_type": "public", "limit": 20}) + "\n").encode('utf-8'))
@@ -2438,13 +2458,13 @@ def run_all_tests():
 
             s_a48 = BufferedSocket()
             s_a48.connect((HOST, PORT))
-            s_a48.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice48", "id": "reg-a48"}) + "\n").encode('utf-8'))
-            recv_matching(s_a48, ["register_ack"], timeout=2.0)
+            s_a48.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice48", "id": "reg-a48"}) + "\n").encode('utf-8'))
+            recv_matching(s_a48, ["account_register_ack"], timeout=2.0)
 
             s_b48 = BufferedSocket()
             s_b48.connect((HOST, PORT))
-            s_b48.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob48", "id": "reg-b48"}) + "\n").encode('utf-8'))
-            recv_matching(s_b48, ["register_ack"], timeout=2.0)
+            s_b48.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob48", "id": "reg-b48"}) + "\n").encode('utf-8'))
+            recv_matching(s_b48, ["account_register_ack"], timeout=2.0)
 
             sent_ids = []
             sent_texts = [f"PageTest48 msg #{i}" for i in range(8)]
@@ -2520,16 +2540,16 @@ def run_all_tests():
             s_unreg49.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-unreg", "conversation_type": "public"}) + "\n").encode('utf-8'))
             unreg_resp = recv_matching(s_unreg49, ["error"], timeout=2.0)
             s_unreg49.close()
-            if unreg_resp and unreg_resp.get("code") == "ERR_NOT_REGISTERED":
-                t49_details.append("49A (unregistered client rejected with ERR_NOT_REGISTERED) OK")
+            if unreg_resp and unreg_resp.get("code") == "ERR_AUTH_REQUIRED":
+                t49_details.append("49A (unauthenticated client rejected with ERR_AUTH_REQUIRED) OK")
             else:
                 t49_passed = False
                 t49_details.append(f"49A failed: {unreg_resp}")
 
             s_reg49 = BufferedSocket()
             s_reg49.connect((HOST, PORT))
-            s_reg49.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistUser49", "id": "reg-49"}) + "\n").encode('utf-8'))
-            recv_matching(s_reg49, ["register_ack"], timeout=2.0)
+            s_reg49.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistUser49", "id": "reg-49"}) + "\n").encode('utf-8'))
+            recv_matching(s_reg49, ["account_register_ack"], timeout=2.0)
 
             # 49B: Invalid conversation_type rejected
             s_reg49.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-bad-conv", "conversation_type": "galactic_chat"}) + "\n").encode('utf-8'))
@@ -2596,13 +2616,13 @@ def run_all_tests():
 
             s_a50 = BufferedSocket()
             s_a50.connect((HOST, PORT))
-            s_a50.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice50", "id": "reg-a50"}) + "\n").encode('utf-8'))
-            recv_matching(s_a50, ["register_ack"], timeout=2.0)
+            s_a50.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice50", "id": "reg-a50"}) + "\n").encode('utf-8'))
+            recv_matching(s_a50, ["account_register_ack"], timeout=2.0)
 
             s_b50 = BufferedSocket()
             s_b50.connect((HOST, PORT))
-            s_b50.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob50", "id": "reg-b50"}) + "\n").encode('utf-8'))
-            recv_matching(s_b50, ["register_ack"], timeout=2.0)
+            s_b50.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob50", "id": "reg-b50"}) + "\n").encode('utf-8'))
+            recv_matching(s_b50, ["account_register_ack"], timeout=2.0)
 
             test_payload = "Line 1\nLine 2\tTabbed\n\"Quotes\" & \\Backslashes\\ \u2764\uFE0F utf8 text"
             s_a50.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "dm-50", "to": "HistBob50", "content": test_payload}) + "\n").encode('utf-8'))
@@ -2642,31 +2662,31 @@ def run_all_tests():
 
             s_a51 = BufferedSocket()
             s_a51.connect((HOST, PORT))
-            s_a51.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice51", "id": "reg-a51"}) + "\n").encode('utf-8'))
-            recv_matching(s_a51, ["register_ack"], timeout=2.0)
+            s_a51.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice51", "id": "reg-a51"}) + "\n").encode('utf-8'))
+            recv_matching(s_a51, ["account_register_ack"], timeout=2.0)
 
             s_b51 = BufferedSocket()
             s_b51.connect((HOST, PORT))
-            s_b51.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob51", "id": "reg-b51"}) + "\n").encode('utf-8'))
-            recv_matching(s_b51, ["register_ack"], timeout=2.0)
+            s_b51.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob51", "id": "reg-b51"}) + "\n").encode('utf-8'))
+            recv_matching(s_b51, ["account_register_ack"], timeout=2.0)
 
-            # Send 6 large direct messages (~400 bytes each). Total history payload would be ~2800 bytes.
-            for i in range(6):
+            # Send 50 large direct messages so a history page exceeds the 16 KiB frame cap.
+            for i in range(50):
                 large_text = f"LargeMsg51 #{i}: " + ("x" * 380)
                 s_a51.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": f"dm-51-{i}", "to": "HistBob51", "content": large_text}) + "\n").encode('utf-8'))
                 recv_matching(s_a51, ["msg_direct_ack"], timeout=2.0)
                 recv_matching(s_b51, ["msg_direct"], timeout=2.0)
 
-            # Request all 6 messages with limit 10
-            s_a51.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-51", "conversation_type": "direct", "with": "HistBob51", "limit": 10}) + "\n").encode('utf-8'))
+            # Request a page large enough to require dynamic packing.
+            s_a51.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-51", "conversation_type": "direct", "with": "HistBob51", "limit": 50}) + "\n").encode('utf-8'))
             raw_h51_line = s_a51.recv_line(timeout=2.0)
             wire_len = len(raw_h51_line.encode('utf-8')) + 1 # including newline
 
             h51_data = json.loads(raw_h51_line)
             msgs_packed = len(h51_data.get("messages", []))
 
-            if wire_len <= 2048 and msgs_packed < 6 and h51_data.get("has_more") is True:
-                t51_details.append(f"51 (history response dynamically packed {msgs_packed} items into {wire_len} bytes <= 2048, has_more=true) OK")
+            if wire_len <= MAX_WIRE_BYTES and 0 < msgs_packed < 50 and h51_data.get("has_more") is True:
+                t51_details.append(f"51 (history response dynamically packed {msgs_packed} items into {wire_len} bytes <= {MAX_WIRE_BYTES}, has_more=true) OK")
             else:
                 t51_passed = False
                 t51_details.append(f"51 failed: wire_len={wire_len}, msgs_packed={msgs_packed}, has_more={h51_data.get('has_more')}")
@@ -2692,13 +2712,13 @@ def run_all_tests():
 
             s_a52 = BufferedSocket()
             s_a52.connect((HOST, PORT))
-            s_a52.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice52", "id": "reg-a52"}) + "\n").encode('utf-8'))
-            recv_matching(s_a52, ["register_ack"], timeout=2.0)
+            s_a52.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice52", "id": "reg-a52"}) + "\n").encode('utf-8'))
+            recv_matching(s_a52, ["account_register_ack"], timeout=2.0)
 
             s_b52 = BufferedSocket()
             s_b52.connect((HOST, PORT))
-            s_b52.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob52", "id": "reg-b52"}) + "\n").encode('utf-8'))
-            recv_matching(s_b52, ["register_ack"], timeout=2.0)
+            s_b52.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob52", "id": "reg-b52"}) + "\n").encode('utf-8'))
+            recv_matching(s_b52, ["account_register_ack"], timeout=2.0)
 
             # Incarnation 1: Alice creates #recycle52 and sends secret
             s_a52.sendall((json.dumps({"version": 1, "type": "room_create_req", "id": "c-52-1", "room": "#recycle52"}) + "\n").encode('utf-8'))
@@ -2752,13 +2772,13 @@ def run_all_tests():
 
             s_u1 = BufferedSocket()
             s_u1.connect((HOST, 8082))
-            s_u1.sendall((json.dumps({"version": 1, "type": "register_req", "username": "FailUser1", "id": "reg-f1"}) + "\n").encode('utf-8'))
-            recv_matching(s_u1, ["register_ack"], timeout=2.0)
+            s_u1.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "FailUser1", "id": "reg-f1"}) + "\n").encode('utf-8'))
+            recv_matching(s_u1, ["account_register_ack"], timeout=2.0)
 
             s_u2 = BufferedSocket()
             s_u2.connect((HOST, 8082))
-            s_u2.sendall((json.dumps({"version": 1, "type": "register_req", "username": "FailUser2", "id": "reg-f2"}) + "\n").encode('utf-8'))
-            recv_matching(s_u2, ["register_ack"], timeout=2.0)
+            s_u2.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "FailUser2", "id": "reg-f2"}) + "\n").encode('utf-8'))
+            recv_matching(s_u2, ["account_register_ack"], timeout=2.0)
 
             # Public message failure
             s_u1.sendall((json.dumps({"version": 1, "type": "msg_send", "id": "pub-fail", "content": "Should not be persisted"}) + "\n").encode('utf-8'))
@@ -2823,8 +2843,8 @@ def run_all_tests():
                     s = BufferedSocket()
                     s.connect((HOST, PORT))
                     uname = f"ConHist54_{tid}"
-                    s.sendall((json.dumps({"version": 1, "type": "register_req", "username": uname, "id": f"reg54-{tid}"}) + "\n").encode('utf-8'))
-                    recv_matching(s, ["register_ack"], timeout=3.0)
+                    s.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": uname, "id": f"reg54-{tid}"}) + "\n").encode('utf-8'))
+                    recv_matching(s, ["account_register_ack"], timeout=3.0)
 
                     # Public message
                     s.sendall((json.dumps({"version": 1, "type": "msg_send", "id": f"pub54-{tid}", "content": f"ConPub from {tid}"}) + "\n").encode('utf-8'))
@@ -2889,13 +2909,13 @@ def run_all_tests():
 
             s_a55 = BufferedSocket()
             s_a55.connect((HOST, PORT))
-            s_a55.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistAlice55", "id": "reg-a55"}) + "\n").encode('utf-8'))
-            recv_matching(s_a55, ["register_ack"], timeout=2.0)
+            s_a55.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistAlice55", "id": "reg-a55"}) + "\n").encode('utf-8'))
+            recv_matching(s_a55, ["account_register_ack"], timeout=2.0)
 
             s_b55 = BufferedSocket()
             s_b55.connect((HOST, PORT))
-            s_b55.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob55", "id": "reg-b55"}) + "\n").encode('utf-8'))
-            recv_matching(s_b55, ["register_ack"], timeout=2.0)
+            s_b55.sendall((json.dumps({"version": 1, "type": "account_register_req", "password": "RegressionPass123", "username": "HistBob55", "id": "reg-b55"}) + "\n").encode('utf-8'))
+            recv_matching(s_b55, ["account_register_ack"], timeout=2.0)
 
             # Alice sends DM to Bob while Bob is connected
             s_a55.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "dm-55", "to": "HistBob55", "content": "Persisted Despite Broken Recipient Socket"}) + "\n").encode('utf-8'))
@@ -2953,7 +2973,7 @@ def run_all_tests():
                 text=True,
                 bufsize=1
             )
-            process.stdin.write(f"127.0.0.1\n{client_port}\n{name}\n")
+            process.stdin.write(f"127.0.0.1\n{client_port}\nC\n{name}\nTestPassword123\n")
             process.stdin.flush()
             reader = ProcessLineReader(process)
             client_processes.append(process)
@@ -2964,10 +2984,10 @@ def run_all_tests():
             process.stdin.flush()
 
         alice_proc, alice_reader = launch_client("CliAlice")
-        _, alice_collected = alice_reader.read_until("Registration successful! Welcome, CliAlice.", timeout=5.0)
+        _, alice_collected = alice_reader.read_until("Account created. Welcome, CliAlice.", timeout=8.0)
 
         bob_proc, bob_reader = launch_client("CliBob")
-        _, bob_collected = bob_reader.read_until("Registration successful! Welcome, CliBob.", timeout=5.0)
+        _, bob_collected = bob_reader.read_until("Account created. Welcome, CliBob.", timeout=8.0)
         alice_reader.read_until("CliBob has joined the chat.", timeout=3.0)
 
         failures = []
@@ -3069,12 +3089,13 @@ def run_all_tests():
         else:
             failures.append("/help")
 
-        # Duplicate username rejection followed by a successful retry
+        # Existing account creation rejection followed by a successful retry
         duplicate_proc, duplicate_reader = launch_client("CliAlice")
-        duplicate_error, _ = duplicate_reader.read_until("already taken", timeout=5.0)
+        duplicate_error, _ = duplicate_reader.read_until("username is unavailable", timeout=8.0)
         send_line(duplicate_proc, "CliDuplicate")
+        send_line(duplicate_proc, "TestPassword123")
         duplicate_retry, _ = duplicate_reader.read_until(
-            "Registration successful! Welcome, CliDuplicate.", timeout=5.0)
+            "Account created. Welcome, CliDuplicate.", timeout=8.0)
         send_line(duplicate_proc, "/quit")
         try:
             duplicate_proc.wait(timeout=3.0)

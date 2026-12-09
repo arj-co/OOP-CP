@@ -15,8 +15,8 @@ namespace protocol {
 inline constexpr char DELIMITER = '\n';
 inline constexpr std::string_view DELIMITER_STR = "\n";
 
-// Maximum permitted message size in bytes across the wire
-inline constexpr std::size_t MAX_MESSAGE_SIZE = 2048;
+// Maximum permitted message frame size in bytes, including the trailing delimiter.
+inline constexpr std::size_t MAX_MESSAGE_SIZE = 16 * 1024;
 
 // Maximum permitted username length in characters
 inline constexpr std::size_t MAX_USERNAME_LENGTH = 32;
@@ -44,6 +44,10 @@ inline constexpr int CURRENT_VERSION = 1;
 // Message type identifiers
 inline constexpr std::string_view TYPE_REGISTER_REQ    = "register_req";
 inline constexpr std::string_view TYPE_REGISTER_ACK    = "register_ack";
+inline constexpr std::string_view TYPE_ACCOUNT_REGISTER_REQ = "account_register_req";
+inline constexpr std::string_view TYPE_ACCOUNT_REGISTER_ACK = "account_register_ack";
+inline constexpr std::string_view TYPE_LOGIN_REQ = "login_req";
+inline constexpr std::string_view TYPE_LOGIN_ACK = "login_ack";
 inline constexpr std::string_view TYPE_MSG_SEND        = "msg_send";
 inline constexpr std::string_view TYPE_MSG_ACK         = "msg_ack";
 inline constexpr std::string_view TYPE_MSG_BROADCAST   = "msg_broadcast";
@@ -109,6 +113,10 @@ inline constexpr std::string_view ERR_MESSAGE_TOO_LARGE   = "ERR_MESSAGE_TOO_LAR
 inline constexpr std::string_view ERR_NOT_REGISTERED      = "ERR_NOT_REGISTERED";
 inline constexpr std::string_view ERR_ALREADY_REGISTERED  = "ERR_ALREADY_REGISTERED";
 inline constexpr std::string_view ERR_USERNAME_TAKEN      = "ERR_USERNAME_TAKEN";
+inline constexpr std::string_view ERR_INVALID_CREDENTIALS = "ERR_INVALID_CREDENTIALS";
+inline constexpr std::string_view ERR_LOGIN_THROTTLED = "ERR_LOGIN_THROTTLED";
+inline constexpr std::string_view ERR_AUTH_REQUIRED = "ERR_AUTH_REQUIRED";
+inline constexpr std::string_view ERR_PASSWORD_POLICY = "ERR_PASSWORD_POLICY";
 inline constexpr std::string_view ERR_INVALID_USERNAME    = "ERR_INVALID_USERNAME";
 inline constexpr std::string_view ERR_INVALID_PAGE        = "ERR_INVALID_PAGE";
 inline constexpr std::string_view ERR_RECIPIENT_NOT_FOUND = "ERR_RECIPIENT_NOT_FOUND";

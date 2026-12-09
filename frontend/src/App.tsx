@@ -42,9 +42,9 @@ export default function App() {
     }
   }, [api.username]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleConnect = useCallback((bridgeUrl: string, username: string) => {
+  const handleConnect = useCallback((bridgeUrl: string, username: string, password: string, mode: 'login' | 'register') => {
     setLoginError(null);
-    api.connect(bridgeUrl, username);
+    api.connect(bridgeUrl, username, password, mode);
   }, [api]);
 
   useEffect(() => {

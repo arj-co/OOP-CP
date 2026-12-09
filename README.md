@@ -16,9 +16,11 @@ JSON protocol (v1) and the original newline-delimited legacy protocol (v0).
 - Public broadcast chat with sender exclusion
 - Username registration with validation
 - Case-insensitive duplicate username rejection
+- Persistent user accounts with Argon2id password hashes
+- Authenticated identities bound to each server connection
 - Graceful `/quit` disconnect and server shutdown
 - Timestamped, thread-safe logging to `logs/chat.log`
-- 2048-byte wire-frame limit with stream buffering
+- 16 KiB wire-frame limit with stream buffering
 - Per-socket send serialization (no interleaved frames)
 - Cross-platform networking (Windows Winsock / POSIX sockets)
 
@@ -31,6 +33,8 @@ JSON protocol (v1) and the original newline-delimited legacy protocol (v0).
 - Cursor-based history pagination (`before_id` / `after_id`)
 - Online user listing with pagination
 - Legacy v0 clients remain fully compatible with public chat
+- Legacy v0 connections are server-assigned guests and cannot use private features
+- Browser connections use HTTPS/WSS; the C++ backend listens on loopback only
 
 ## Project structure
 
@@ -59,6 +63,7 @@ JSON protocol (v1) and the original newline-delimited legacy protocol (v0).
 - CMake 3.15 or newer
 - A C++17 compiler
 - SQLite3 development library
+- Argon2 development library
 - Python 3 (only for the regression suite)
 
 ### Install prerequisites
@@ -66,14 +71,14 @@ JSON protocol (v1) and the original newline-delimited legacy protocol (v0).
 macOS (Homebrew):
 
 ```bash
-brew install cmake sqlite
+brew install cmake sqlite argon2
 ```
 
 Ubuntu / Debian:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake libsqlite3-dev python3
+sudo apt-get install -y build-essential cmake libsqlite3-dev libargon2-dev python3
 ```
 
 Windows:
@@ -82,6 +87,8 @@ Windows:
 - Install CMake.
 - Install SQLite3 development files and make sure they are discoverable by
   CMake (or adjust `SQLite3_ROOT`).
+- Install the Argon2 development package. With MSYS2 UCRT64, run
+  `pacman -S mingw-w64-ucrt-x86_64-argon2` in the UCRT64 shell.
 
 ## Build
 
@@ -103,7 +110,7 @@ Linux / macOS:
 g++ -std=c++17 -Wall -Wextra -pthread -Icommon/include -Iserver/include \
     server/src/main.cpp server/src/server.cpp server/src/client_manager.cpp \
     server/src/room_manager.cpp server/src/message_store.cpp server/src/logger.cpp \
-    -lsqlite3 -o chat_server
+    server/src/secure_random.cpp -lsqlite3 -largon2 -o chat_server
 
 g++ -std=c++17 -Wall -Wextra -pthread -Icommon/include -Iclient/include \
     client/src/main.cpp client/src/client.cpp client/src/chat_session.cpp \
@@ -117,7 +124,7 @@ Windows (MinGW):
 g++ -std=c++17 -Wall -Wextra -Icommon/include -Iserver/include \
     server/src/main.cpp server/src/server.cpp server/src/client_manager.cpp \
     server/src/room_manager.cpp server/src/message_store.cpp server/src/logger.cpp \
-    -lws2_32 -lsqlite3 -o chat_server.exe
+    server/src/secure_random.cpp -lws2_32 -lbcrypt -lsqlite3 -largon2 -o chat_server.exe
 
 g++ -std=c++17 -Wall -Wextra -Icommon/include -Iclient/include \
     client/src/main.cpp client/src/client.cpp client/src/chat_session.cpp \
@@ -146,7 +153,10 @@ Start one or more clients in separate terminals:
 ./build/chat_client
 ```
 
-Enter the server IP (default `127.0.0.1`), port (default `8080`), and username.
+The console client connects to `127.0.0.1:8080` on the same machine as the
+server. Choose sign-in or account creation, then enter your username and
+passphrase. Password input is hidden. Browser clients connect through the
+HTTPS/WSS bridge described in [`docs/PHASE2_SETUP.md`](docs/PHASE2_SETUP.md).
 Usernames must be 1–32 characters and may contain letters, digits, `_`, and `-`.
 
 ## Client commands
@@ -185,10 +195,12 @@ TCP CHAT CLIENT
 
 Server IP: 127.0.0.1
 Server Port: 8080
+[L]og in or [C]reate account? (L): C
 Username: Alice
+Passphrase (input hidden): [not echoed]
 Connecting to server...
 Connected to server.
-Registration successful! Welcome, Alice.
+Account created. Welcome, Alice.
 
 ----------------------------------------
 Type a message, or /help to see all commands.
@@ -243,11 +255,13 @@ The full wire specification is in
 Key invariants:
 
 - Newline-delimited framing (`\n`)
-- Maximum frame size: 2048 bytes
+- Maximum frame size: 16 KiB (16,384 bytes)
 - Current structured protocol version: `1`
 - UTF-8 text with JSON escaping for embedded newlines
-- Legacy v0 registration: `<username>\n`, reply `OK\n` or an error token
-- Structured v1 registration: `register_req` → `register_ack`
+- Legacy v0 connections receive a server-assigned guest name and can send public chat only
+- Structured v1 account creation: `account_register_req` → `account_register_ack`
+- Structured v1 sign-in: `login_req` → `login_ack`
+- Username-only `register_req` is rejected
 
 ## Project status
 
@@ -261,9 +275,7 @@ exposed through the console client.
 
 Remaining work is outside the current MVP scope:
 
-- Authentication and password-based accounts
 - Heartbeat / keep-alive detection
-- TLS transport encryption
 - Graphical client
 - Server administration and moderation tools
 - Deployment packaging

@@ -9,19 +9,18 @@ import { IcLogo } from './icons';
 interface LoginModalProps {
   status: ConnectionStatus;
   error: string | null;        // last registration error from server
-  onConnect: (bridgeUrl: string, username: string) => void;
+  onConnect: (bridgeUrl: string, username: string, password: string, mode: 'login' | 'register') => void;
 }
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
 
 export default function LoginModal({ status, error, onConnect }: LoginModalProps) {
-  // Use the Vite /ws proxy path — adapts to localhost or LAN IP automatically.
-  // Remote browsers load the page from ws://<LAN-IP>:5173, so this resolves
-  // to ws://<LAN-IP>:5173/ws which Vite proxies to the bridge on localhost:8081.
   const [bridgeUrl, setBridgeUrl] = useState(
-    `ws://${window.location.hostname}:${window.location.port || '5173'}/ws`
+    import.meta.env.VITE_CHAT_BRIDGE_URL || `wss://${window.location.hostname}:8081`
   );
   const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [mode, setMode] = useState<'login' | 'register'>('login');
   const [localError, setLocalError] = useState('');
   const usernameRef = useRef<HTMLInputElement>(null);
 
@@ -32,25 +31,32 @@ export default function LoginModal({ status, error, onConnect }: LoginModalProps
   const isConnecting = status === 'connecting';
   const serverError = error && !localError ? error : null;
 
-  const validate = (uname: string): string => {
+  const validate = (uname: string, secret: string): string => {
     if (!uname) return 'Username is required';
     if (!USERNAME_PATTERN.test(uname)) {
       if (uname.length > 32) return 'Maximum 32 characters';
       return 'Only letters, digits, _ and - are allowed';
+    }
+    if (mode === 'register' && new TextEncoder().encode(secret).length < 8) {
+      return 'Use a passphrase of at least 8 UTF-8 bytes';
+    }
+    if (!secret || new TextEncoder().encode(secret).length > 256) {
+      return 'Password must be 1–256 UTF-8 bytes';
     }
     return '';
   };
 
   const handleSubmit = () => {
     const trimmed = username.trim();
-    const err = validate(trimmed);
+    const err = validate(trimmed, password);
     if (err) { setLocalError(err); return; }
-    if (!bridgeUrl.trim().startsWith('ws')) {
-      setLocalError('Bridge URL must start with ws:// or wss://');
+    if (!bridgeUrl.trim().startsWith('wss://')) {
+      setLocalError('Secure bridge URL must start with wss://');
       return;
     }
     setLocalError('');
-    onConnect(bridgeUrl.trim(), trimmed);
+    onConnect(bridgeUrl.trim(), trimmed, password, mode);
+    setPassword('');
   };
 
   const handleKey = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -102,6 +108,19 @@ export default function LoginModal({ status, error, onConnect }: LoginModalProps
               autoComplete="off"
               maxLength={32}
             />
+            <label className="form-label" htmlFor="login-password">Passphrase</label>
+            <input
+              id="login-password"
+              className="input-field"
+              type="password"
+              placeholder={mode === 'register' ? 'At least 8 UTF-8 bytes' : 'Your account passphrase'}
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); setLocalError(''); }}
+              onKeyDown={handleKey}
+              disabled={isConnecting}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              maxLength={256}
+            />
             {displayError && (
               <span className="form-error" role="alert">{displayError}</span>
             )}
@@ -114,11 +133,20 @@ export default function LoginModal({ status, error, onConnect }: LoginModalProps
             onClick={handleSubmit}
             disabled={isConnecting}
           >
-            {isConnecting ? 'Connecting…' : 'Connect & Sign In'}
+            {isConnecting ? 'Connecting…' : mode === 'register' ? 'Create Account' : 'Sign In'}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary w-full"
+            onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setLocalError(''); }}
+            disabled={isConnecting}
+          >
+            {mode === 'login' ? 'Create a new account' : 'I already have an account'}
           </button>
 
           <p className="text-xs text-secondary" style={{ textAlign: 'center', marginTop: 4 }}>
-            C++ server :8080 · Bridge :8081 · Frontend :5173 (all on host laptop)
+            Secure bridge :8081 · Frontend :5173 (server stays local to host laptop)
           </p>
         </div>
       </div>
