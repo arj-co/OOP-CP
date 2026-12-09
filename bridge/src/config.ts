@@ -16,6 +16,17 @@ export interface BridgeConfig {
   pingIntervalMs: number;
   tlsCertPath: string;
   tlsKeyPath: string;
+  stunUrls: string[];
+  turnUrls: string[];
+  turnSharedSecret: string;
+  turnCredentialTtlSeconds: number;
+}
+
+function parseUrlList(value: string | undefined, fallback = ''): string[] {
+  return (value || fallback)
+    .split(',')
+    .map((url) => url.trim())
+    .filter(Boolean);
 }
 
 function parseArg(flag: string): string | undefined {
@@ -78,6 +89,10 @@ export function loadConfig(): BridgeConfig {
 
   const tlsCertPath = parseArg('--tls-cert') || process.env.BRIDGE_TLS_CERT || '';
   const tlsKeyPath = parseArg('--tls-key') || process.env.BRIDGE_TLS_KEY || '';
+  const stunUrls = parseUrlList(process.env.STUN_URLS, 'stun:stun.l.google.com:19302');
+  const turnUrls = parseUrlList(process.env.TURN_URLS);
+  const turnSharedSecret = process.env.TURN_SHARED_SECRET || '';
+  const turnCredentialTtlSeconds = parseInt(process.env.TURN_CREDENTIAL_TTL_SECONDS || '600', 10);
 
   return {
     bridgeHost,
@@ -90,5 +105,11 @@ export function loadConfig(): BridgeConfig {
     pingIntervalMs: isNaN(pingIntervalMs) ? 30000 : pingIntervalMs,
     tlsCertPath,
     tlsKeyPath,
+    stunUrls,
+    turnUrls,
+    turnSharedSecret,
+    turnCredentialTtlSeconds: isNaN(turnCredentialTtlSeconds) || turnCredentialTtlSeconds < 60
+      ? 600
+      : turnCredentialTtlSeconds,
   };
 }

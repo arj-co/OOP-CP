@@ -18,14 +18,15 @@ const TCP_PORT = 8096;
 const BRIDGE_PORT = 8097;
 
 function findServerExe(): string {
+  const serverName = process.platform === 'win32' ? 'chat_server.exe' : 'chat_server';
   const candidates = [
-    path.resolve(process.cwd(), 'build', 'chat_server.exe'),
-    path.resolve(process.cwd(), '..', 'build', 'chat_server.exe'),
+    path.resolve(process.cwd(), 'build', serverName),
+    path.resolve(process.cwd(), '..', 'build', serverName),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error('chat_server.exe not found in build/');
+  throw new Error(`${serverName} not found in build/`);
 }
 
 function sleep(ms: number): Promise<void> {

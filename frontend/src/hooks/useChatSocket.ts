@@ -15,6 +15,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AttachmentMetadata,
+  ActiveCallState,
+  CallMode,
+  CallSignal,
   ChatMessage,
   ConnectionStatus,
   HistoryEntry,
@@ -45,6 +48,14 @@ interface ServerFrame {
   to?: string;
   room?: string;
   attachment?: AttachmentMetadata;
+  call_id?: string;
+  mode?: CallMode;
+  peer?: string;
+  role?: 'caller' | 'callee';
+  signal_id?: string;
+  signal_type?: 'offer' | 'answer' | 'ice_candidate';
+  description?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
   // msg_broadcast, msg_direct, room_msg
   from?: string;
   content?: string;
@@ -77,6 +88,9 @@ interface ServerFrame {
 export interface ChatSocketAPI {
   status: ConnectionStatus;
   username: string | null;
+  call: ActiveCallState | null;
+  callSignals: CallSignal[];
+  callError: string | null;
   onlineUsers: string[];
   totalUsers: number;
   presenceEvents: PresenceEvent[];
@@ -113,6 +127,17 @@ export interface ChatSocketAPI {
   // Connection management
   connect(bridgeUrl: string, loginAs: string, password: string, mode: 'login' | 'register'): void;
   disconnect(): void;
+
+  // One-to-one calling
+  startCall(peer: string, mode: CallMode): boolean;
+  acceptCall(): void;
+  rejectCall(): void;
+  cancelCall(): void;
+  endCall(errorMessage?: string): void;
+  markCallActive(): void;
+  sendCallSignal(callId: string, signal: Omit<CallSignal, 'id' | 'callId' | 'from'>): boolean;
+  getIceServers(): Promise<RTCIceServer[]>;
+  clearCallError(): void;
 
   // Messaging
   sendPublic(content: string, attachment?: AttachmentMetadata): void;
@@ -159,6 +184,9 @@ export interface ChatSocketAPI {
 export function useChatSocket(): ChatSocketAPI {
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
   const [username, setUsername] = useState<string | null>(null);
+  const [call, setCall] = useState<ActiveCallState | null>(null);
+  const [callSignals, setCallSignals] = useState<CallSignal[]>([]);
+  const [callError, setCallError] = useState<string | null>(null);
   const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
   const [totalUsers, setTotalUsers] = useState<number>(0);
   const [presenceEvents, setPresenceEvents] = useState<PresenceEvent[]>([]);
@@ -196,6 +224,7 @@ export function useChatSocket(): ChatSocketAPI {
   const usernameRef = useRef<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
   const httpBaseUrlRef = useRef<string>('');
+  const callRef = useRef<ActiveCallState | null>(null);
   const pendingLoginRef = useRef<{ username: string; password: string; mode: 'login' | 'register' } | null>(null);
 
   // Map from correlation id → local message id (for ACK tracking)
@@ -205,6 +234,12 @@ export function useChatSocket(): ChatSocketAPI {
 
   // Track server msg_ids we have received to prevent duplicates on reconnect
   const seenMsgIds = useRef(new Set<string>());
+
+  const setCurrentCall = useCallback((next: ActiveCallState | null) => {
+    callRef.current = next;
+    setCall(next);
+    if (!next) setCallSignals([]);
+  }, []);
 
   // Keep username ref current
   useEffect(() => { usernameRef.current = username; }, [username]);
@@ -217,7 +252,9 @@ export function useChatSocket(): ChatSocketAPI {
   ) => {
     const safeRawText = rawText
       .replace(/("password"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3')
-      .replace(/("auth_token"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3');
+      .replace(/("auth_token"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3')
+      .replace(/("sdp"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[CALL DATA REDACTED]$3')
+      .replace(/("candidate"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[CALL DATA REDACTED]$3');
     let parsed: Record<string, unknown> | undefined;
     let protoVersion: 'v1-structured' | 'v0-legacy' | 'unknown' = 'unknown';
     let type: string | undefined;
@@ -352,6 +389,71 @@ export function useChatSocket(): ChatSocketAPI {
           // Fetch initial online users and rooms
           sendFrame({ version: 1, type: 'user_list_req', id: makeId(), page: 1, limit: 50 });
           sendFrame({ version: 1, type: 'room_list_req', id: makeId(), page: 1, limit: 50 });
+        }
+        break;
+      }
+
+      case 'call_outgoing': {
+        if (frame.call_id && frame.peer && frame.mode) {
+          setCurrentCall({ id: frame.call_id, peer: frame.peer, mode: frame.mode, direction: 'outgoing', status: 'ringing' });
+        }
+        break;
+      }
+
+      case 'call_incoming': {
+        if (frame.call_id && frame.from && frame.mode) {
+          if (callRef.current) {
+            sendFrame({ version: 1, type: 'call_reject', call_id: frame.call_id });
+          } else {
+            setCallError(null);
+            setCallSignals([]);
+            setCurrentCall({ id: frame.call_id, peer: frame.from, mode: frame.mode, direction: 'incoming', status: 'ringing' });
+          }
+        }
+        break;
+      }
+
+      case 'call_accepted': {
+        if (frame.call_id && frame.peer && frame.mode) {
+          setCurrentCall({
+            id: frame.call_id,
+            peer: frame.peer,
+            mode: frame.mode,
+            direction: frame.role === 'callee' ? 'incoming' : 'outgoing',
+            status: 'connecting',
+          });
+        }
+        break;
+      }
+
+      case 'call_signal': {
+        const current = callRef.current;
+        if (current && frame.call_id === current.id && frame.signal_id && frame.from && frame.signal_type) {
+          setCallSignals((prev) => [...prev, {
+            id: frame.signal_id!,
+            callId: frame.call_id!,
+            from: frame.from!,
+            signalType: frame.signal_type!,
+            description: frame.description,
+            candidate: frame.candidate,
+          }]);
+        }
+        break;
+      }
+
+      case 'call_failed': {
+        setCurrentCall(null);
+        setCallError(frame.detail ?? 'Call could not be started.');
+        break;
+      }
+
+      case 'call_rejected':
+      case 'call_cancelled':
+      case 'call_ended':
+      case 'call_timeout': {
+        if (callRef.current && (!frame.call_id || frame.call_id === callRef.current.id)) {
+          setCurrentCall(null);
+          setCallError(frame.detail ?? (type === 'call_timeout' ? 'No answer.' : 'Call ended.'));
         }
         break;
       }
@@ -814,7 +916,83 @@ export function useChatSocket(): ChatSocketAPI {
       default:
         break;
     }
-  }, [appendMessage, recordFrame, sendFrame]);
+  }, [appendMessage, recordFrame, sendFrame, setCurrentCall]);
+
+  const startCall = useCallback((peer: string, mode: CallMode): boolean => {
+    if (callRef.current || !peer.trim()) return false;
+    setCallError(null);
+    setCallSignals([]);
+    setCurrentCall({ id: 'pending', peer, mode, direction: 'outgoing', status: 'starting' });
+    const sent = sendFrame({ version: 1, type: 'call_start', to: peer, mode });
+    if (!sent) {
+      setCurrentCall(null);
+      setCallError('Could not contact the call service.');
+    }
+    return sent;
+  }, [sendFrame, setCurrentCall]);
+
+  const acceptCall = useCallback(() => {
+    const current = callRef.current;
+    if (!current || current.direction !== 'incoming' || current.status !== 'ringing') return;
+    if (sendFrame({ version: 1, type: 'call_accept', call_id: current.id })) {
+      setCurrentCall({ ...current, status: 'connecting' });
+    }
+  }, [sendFrame, setCurrentCall]);
+
+  const rejectCall = useCallback(() => {
+    const current = callRef.current;
+    if (!current || current.direction !== 'incoming') return;
+    sendFrame({ version: 1, type: 'call_reject', call_id: current.id });
+    setCurrentCall(null);
+  }, [sendFrame, setCurrentCall]);
+
+  const cancelCall = useCallback(() => {
+    const current = callRef.current;
+    if (!current || current.direction !== 'outgoing' || current.status === 'connecting' || current.status === 'active') return;
+    sendFrame({ version: 1, type: 'call_cancel', call_id: current.id });
+    setCurrentCall(null);
+  }, [sendFrame, setCurrentCall]);
+
+  const endCall = useCallback((errorMessage?: string) => {
+    const current = callRef.current;
+    if (current && current.id !== 'pending') {
+      sendFrame({ version: 1, type: current.status === 'ringing' && current.direction === 'outgoing' ? 'call_cancel' : 'call_end', call_id: current.id });
+    }
+    setCurrentCall(null);
+    if (errorMessage) setCallError(errorMessage);
+  }, [sendFrame, setCurrentCall]);
+
+  const markCallActive = useCallback(() => {
+    const current = callRef.current;
+    if (current && current.status === 'connecting') setCurrentCall({ ...current, status: 'active' });
+  }, [setCurrentCall]);
+
+  const sendCallSignal = useCallback((
+    callId: string,
+    signal: Omit<CallSignal, 'id' | 'callId' | 'from'>
+  ): boolean => sendFrame({
+    version: 1,
+    type: 'call_signal',
+    call_id: callId,
+    signal_type: signal.signalType,
+    ...(signal.description ? { description: signal.description } : {}),
+    ...(signal.candidate ? { candidate: signal.candidate } : {}),
+  }), [sendFrame]);
+
+  const getIceServers = useCallback(async (): Promise<RTCIceServer[]> => {
+    const token = authTokenRef.current;
+    const baseUrl = httpBaseUrlRef.current;
+    if (!token || !baseUrl) throw new Error('Sign in before starting a call.');
+    const response = await fetch(`${baseUrl}/api/calls/ice-config`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (!response.ok) throw new Error('Could not load call network configuration.');
+    const body = await response.json() as { iceServers?: RTCIceServer[] };
+    return Array.isArray(body.iceServers) ? body.iceServers : [];
+  }, []);
+
+  const clearCallError = useCallback(() => setCallError(null), []);
 
   // ── Connect ───────────────────────────────────────────────────────────
   const connect = useCallback((bridgeUrl: string, loginAs: string, password: string, mode: 'login' | 'register') => {
@@ -888,6 +1066,8 @@ export function useChatSocket(): ChatSocketAPI {
       }
       setUsername(null);
       usernameRef.current = null;
+      setCurrentCall(null);
+      setCallError(null);
       authTokenRef.current = null;
       pendingLoginRef.current = null;
       appendMessage({
@@ -908,7 +1088,7 @@ export function useChatSocket(): ChatSocketAPI {
         persistence: 'failed',
       });
     });
-  }, [appendMessage, handleFrame, sendFrame]);
+  }, [appendMessage, handleFrame, sendFrame, setCurrentCall]);
 
   // ── Disconnect ────────────────────────────────────────────────────────
   const disconnect = useCallback(() => {
@@ -1210,6 +1390,9 @@ export function useChatSocket(): ChatSocketAPI {
   return {
     status,
     username,
+    call,
+    callSignals,
+    callError,
     onlineUsers,
     totalUsers,
     userListPage,
@@ -1236,6 +1419,15 @@ export function useChatSocket(): ChatSocketAPI {
     outboundBytes,
     connect,
     disconnect,
+    startCall,
+    acceptCall,
+    rejectCall,
+    cancelCall,
+    endCall,
+    markCallActive,
+    sendCallSignal,
+    getIceServers,
+    clearCallError,
     sendPublic,
     sendPrivate,
     uploadAttachment,
