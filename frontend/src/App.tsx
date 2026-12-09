@@ -117,11 +117,13 @@ export default function App() {
 
       {activeView === 'history' && (
         <HistoryView
+          username={api.username ?? undefined}
           joinedRooms={api.joinedRooms}
           onlineUsers={api.onlineUsers}
           historyEntries={api.historyEntries}
           historyHasMore={api.historyHasMore}
           historyCount={api.historyCount}
+          fetchAttachmentUrl={api.fetchAttachmentUrl}
           onRequestHistory={api.requestHistory}
         />
       )}

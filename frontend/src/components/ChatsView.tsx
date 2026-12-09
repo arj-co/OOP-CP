@@ -4,7 +4,7 @@
  * Supports Message Flight Recorder inspection for any selected message.
  */
 import { useState, useCallback } from 'react';
-import type { ChatContext, ChatMessage } from '../types';
+import type { AttachmentMetadata, ChatContext, ChatMessage } from '../types';
 import ChatSidebar from './ChatSidebar';
 import MessageFeed from './MessageFeed';
 import ComposeBar from './ComposeBar';
@@ -57,16 +57,16 @@ export default function ChatsView({ api, activeContext, onContextChange }: Chats
 
   const visibleMessages = filterMessages(messages, activeContext, username ?? '');
 
-  const handleSend = useCallback((body: string) => {
+  const handleSend = useCallback((body: string, attachment?: AttachmentMetadata) => {
     switch (activeContext.type) {
       case 'global':
-        api.sendPublic(body);
+        api.sendPublic(body, attachment);
         break;
       case 'room':
-        api.sendRoomMessage(activeContext.room, body);
+        api.sendRoomMessage(activeContext.room, body, attachment);
         break;
       case 'dm':
-        api.sendPrivate(activeContext.peer, body);
+        api.sendPrivate(activeContext.peer, body, attachment);
         break;
     }
   }, [activeContext, api]);
@@ -135,8 +135,13 @@ export default function ChatsView({ api, activeContext, onContextChange }: Chats
               messages={visibleMessages}
               currentUser={username ?? ''}
               onSelectMessage={setSelectedMessage}
+              fetchAttachmentUrl={api.fetchAttachmentUrl}
             />
-            <ComposeBar context={activeContext} onSend={handleSend} />
+            <ComposeBar
+              context={activeContext}
+              onSend={handleSend}
+              onUploadAttachment={api.uploadAttachment}
+            />
           </div>
 
           {selectedMessage && (
