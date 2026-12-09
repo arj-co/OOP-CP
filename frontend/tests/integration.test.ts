@@ -171,7 +171,7 @@ async function setup() {
       bridgeHost: '127.0.0.1',
       tcpPort: TCP_PORT,
       tcpHost: '127.0.0.1',
-      maxPayloadBytes: 2048,
+      maxPayloadBytes: 16 * 1024,
       pingIntervalMs: 30000,
     });
     await bridgeInstance.start();

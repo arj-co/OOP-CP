@@ -176,7 +176,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                     line.pop_back();
                 }
 
-                // Check message size limit (MAX_MESSAGE_SIZE = 2048 bytes wire size including DELIMITER)
+                // Check message size limit (MAX_MESSAGE_SIZE includes the wire delimiter).
                 if (wireSize > protocol::MAX_MESSAGE_SIZE) {
                     if (!isRegistered) {
                         m_logger.warning("Client registration rejected: message exceeds MAX_MESSAGE_SIZE (" + std::to_string(wireSize) + " > " + std::to_string(protocol::MAX_MESSAGE_SIZE) + ") (" + clientEndpoint + ")");
@@ -930,7 +930,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             continue;
                         }
 
-                        // Pack messages into history_resp enforcing the strict 2048-byte MAX_MESSAGE_SIZE wire limit
+                        // Pack messages into history_resp enforcing the MAX_MESSAGE_SIZE wire limit.
                         auto resp = protocol::StructuredMessage::createHistoryResp(
                             msg.conversationType, msg.withUser, respCanonRoom, {}, hasMore, msg.id);
 
@@ -972,7 +972,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         if (packed.empty() && !retrievedItems.empty()) {
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_MESSAGE_TOO_LARGE,
-                                "Historical message exceeds 2048-byte wire framing limit for history response",
+                                "Historical message exceeds the wire framing limit for history response",
                                 msg.id);
                             ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
                             continue;

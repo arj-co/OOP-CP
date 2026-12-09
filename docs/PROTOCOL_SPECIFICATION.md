@@ -13,7 +13,7 @@ The architecture supports two distinct operational modes over a persistent strea
 1. **Legacy Protocol (v0)**: Plain text, newline-delimited commands developed in Phase 1–3.
 2. **Structured Protocol (v1)**: Self-describing, single-line JSON objects with newline-delimited framing, correlation IDs, timestamps, monotonic message sequencing, and reserved attributes for roadmap expansion (private messages, chat rooms, message persistence, and session recovery).
 
-Both protocols operate over standard IPv4 TCP stream sockets with strict 2048-byte wire framing.
+Both protocols operate over standard IPv4 TCP stream sockets with strict 16384-byte wire framing.
 
 ---
 
@@ -22,7 +22,7 @@ Both protocols operate over standard IPv4 TCP stream sockets with strict 2048-by
 | Attribute | Specification | Rationale |
 |---|---|---|
 | **Framing Delimiter** | Newline byte `\n` (`0x0A`) | Stream boundary for TCP framing. Carriage returns (`\r`) before delimiters are stripped. |
-| **Max Message Size** | 2048 bytes (including `\n`) | Hard upper limit to prevent buffer exhaustion and denial of service. |
+| **Max Message Size** | 16384 bytes (including `\n`) | Hard upper limit to prevent buffer exhaustion and denial of service. |
 | **Encoding** | UTF-8 | Universal unicode character representation. |
 | **Multiline Content** | JSON-escaped `\n` (`\x5C\x6E`) | Enables multi-line chat content without breaking the outer TCP framing boundary. |
 | **Concurrency** | Per-client send synchronization | Dedicated `std::mutex` per client ensures zero interleaving of concurrent broadcasts. |
@@ -63,9 +63,9 @@ Rather than naive string matching, the server employs an unambiguous protocol de
 5. **Mathematical Impossibility of Legacy Misinterpretation**: Legacy usernames require `[a-zA-Z0-9_-]` (1 to 32 chars). Any JSON syntax containing `{`, `}`, `"`, `:`, `,`, ` `, or `\` automatically fails legacy username validation.
 
 ### Wire Size Invariants Under JSON Escaping
-JSON string escaping expands certain characters (`"` -> `\"`, `\` -> `\\`, `\n` -> `\n`, control codes -> `\u00xx`). Consequently, a raw unescaped message under 2048 bytes can expand beyond the 2048-byte wire limit once wrapped in the serialized JSON broadcast envelope (`msg_broadcast`).
-- **Server Rejection (`msg_send`)**: If `structBroadcast.serializeWire().size() > 2048`, the server rejects the message with `ERR_MESSAGE_TOO_LARGE` (returning the sender's request ID `id`), drops the broadcast, and does not leak oversized frames onto the network.
-- **Defensive Bounding (`broadcastStructured`)**: All broadcast pathways invoke `truncateToFitWire(2048)` to guarantee that no serialized JSON envelope ever exceeds the 2048-byte wire framing limit, preserving UTF-8 boundary integrity.
+JSON string escaping expands certain characters (`"` -> `\"`, `\` -> `\\`, `\n` -> `\n`, control codes -> `\u00xx`). Consequently, a raw unescaped message under 16384 bytes can expand beyond the 16384-byte wire limit once wrapped in the serialized JSON broadcast envelope (`msg_broadcast`).
+- **Server Rejection (`msg_send`)**: If `structBroadcast.serializeWire().size() > 16384`, the server rejects the message with `ERR_MESSAGE_TOO_LARGE` (returning the sender's request ID `id`), drops the broadcast, and does not leak oversized frames onto the network.
+- **Defensive Bounding (`broadcastStructured`)**: All broadcast pathways invoke `truncateToFitWire(16384)` to guarantee that no serialized JSON envelope ever exceeds the 16384-byte wire framing limit, preserving UTF-8 boundary integrity.
 
 ---
 
@@ -179,8 +179,8 @@ Returned by the server containing active registered users:
 - Includes all currently active, successfully registered users (including the requesting client).
 - Duplicate and rejected registrations never appear in the list.
 - Disconnected clients are removed immediately before leave events are dispatched.
-- Page limit is strictly clamped to `50` users. With maximum username length of 32 characters, $50 \times 35 + 130 \approx 1880$ bytes, guaranteeing every page response fits within the 2048-byte wire frame.
-- If a response would exceed 2048 bytes, the server safely responds with `ERR_MESSAGE_TOO_LARGE` without leaking oversized frames or truncating usernames.
+- Page limit is strictly clamped to `50` users. With maximum username length of 32 characters, $50 \times 35 + 130 \approx 1880$ bytes, guaranteeing every page response fits within the 16384-byte wire frame.
+- If a response would exceed 16384 bytes, the server safely responds with `ERR_MESSAGE_TOO_LARGE` without leaking oversized frames or truncating usernames.
 
 ### 4.11 User Join and Leave Updates (`user_joined`, `user_left`, `system_event`)
 When a user registers or disconnects, the server broadcasts an event to all remaining clients:
@@ -260,7 +260,7 @@ Delivered strictly and exclusively to the recipient socket:
 4. **Error Handling**:
    - Nonexistent recipient -> `ERR_RECIPIENT_NOT_FOUND`.
    - Attempting to direct-message oneself -> `ERR_CANNOT_MESSAGE_SELF`.
-   - Oversized message (envelope > 2048 bytes) -> `ERR_MESSAGE_TOO_LARGE`.
+   - Oversized message (envelope > 16384 bytes) -> `ERR_MESSAGE_TOO_LARGE`.
    - Recipient disconnects during delivery -> gracefully handled without crashing worker threads or leaking to others.
 
 ---
@@ -275,7 +275,7 @@ Chat rooms provide distinct, isolated multi-user channels within the server.
 4. **Empty Room Lifecycle**: Rooms are strictly ephemeral and in-memory. When the last member leaves (via explicit `room_leave_req` or disconnect), the room is automatically deleted. Re-creating the room thereafter is permitted.
 5. **Sender ACK Policy**: When a member sends `room_msg_req`, the sender receives `room_msg_ack` containing `msg_id` and does not receive the peer broadcast `room_msg`.
 6. **Authorization Enforcement**: Non-members cannot send messages to a room or query room members (`ERR_NOT_IN_ROOM`). Unregistered clients cannot perform any room operations (`ERR_NOT_REGISTERED`).
-7. **Pagination**: Room lists and member lists support pagination (`page` and `limit`, capped at 50) ensuring all responses fit within 2048 bytes.
+7. **Pagination**: Room lists and member lists support pagination (`page` and `limit`, capped at 50) ensuring all responses fit within 16384 bytes.
 
 #### Room Creation (`room_create_req` & `room_create_resp`)
 ```json
@@ -423,7 +423,7 @@ Storage is implemented via the thread-safe `MessageStore` component using a loca
   - `before_id`: Returns messages strictly older than the cursor ID (backward pagination).
   - `after_id`: Returns messages strictly newer than the cursor ID (forward pagination).
   - No cursor: Returns the most recent page of messages up to `limit`.
-- **Wire Bounding Invariant**: Complete `HistoryItem` records are packed dynamically into `history_resp` until the 2048-byte `MAX_MESSAGE_SIZE` frame limit is approached. When packing would exceed 2048 bytes, the server halts packing, sets `has_more: true`, and transmits the valid JSON frame without truncation.
+- **Wire Bounding Invariant**: Complete `HistoryItem` records are packed dynamically into `history_resp` until the 16384-byte `MAX_MESSAGE_SIZE` frame limit is approached. When packing would exceed 16384 bytes, the server halts packing, sets `has_more: true`, and transmits the valid JSON frame without truncation.
 
 #### History Request (`history_req`)
 ```json
@@ -485,7 +485,7 @@ Fields:
 | `ERR_INVALID_USERNAME` | Username fails character or length validation rules | Sends error; closes connection |
 | `ERR_USERNAME_TAKEN` | Username matches existing client case-insensitively | Sends error; closes connection |
 | `ERR_EMPTY_MESSAGE` | `"content"` string is empty | Sends error; ignores message |
-| `ERR_MESSAGE_TOO_LARGE` | Wire size exceeds 2048 bytes | Sends error; drops frame or terminates rogue stream |
+| `ERR_MESSAGE_TOO_LARGE` | Wire size exceeds 16384 bytes | Sends error; drops frame or terminates rogue stream |
 | `ERR_RECIPIENT_NOT_FOUND` | Target recipient username does not exist or is offline | Sends error with correlation ID |
 | `ERR_CANNOT_MESSAGE_SELF` | Target recipient username matches sender | Sends error with correlation ID |
 | `ERR_INVALID_ROOM_NAME` | Room name empty, > 32 characters, or contains invalid characters | Sends error with correlation ID |

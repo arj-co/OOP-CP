@@ -162,7 +162,7 @@ async function runTests() {
       bridgePort: BRIDGE_PORT,
       tcpHost: '127.0.0.1',
       tcpPort: TCP_PORT,
-      maxPayloadSize: 2048,
+      maxPayloadSize: 16 * 1024,
       pingIntervalMs: 5000,
     };
 
@@ -347,7 +347,7 @@ async function runTests() {
 
     // Test 8: Oversized Payload Guard
     console.log('\n--- Test 8: Bridge Wire Limit Guard (Oversized Payloads) ---');
-    const hugeContent = 'A'.repeat(2500);
+    const hugeContent = 'A'.repeat(16 * 1024);
     alice.send({
       version: 1,
       type: 'msg_send',
@@ -356,7 +356,7 @@ async function runTests() {
     });
 
     const sizeErr = await alice.waitForMessage((m) => m.type === 'error' && m.code === 'ERR_MESSAGE_TOO_LARGE');
-    assert(!!sizeErr, 'Bridge safely rejects oversized payload (>2048 bytes) with ERR_MESSAGE_TOO_LARGE');
+    assert(!!sizeErr, 'Bridge safely rejects serialized payloads exceeding 16 KiB with ERR_MESSAGE_TOO_LARGE');
 
     // Test 9: Disconnection Cleanup & Presence Broadcast
     console.log('\n--- Test 9: Disconnection and Presence Propagation ---');

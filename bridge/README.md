@@ -27,7 +27,7 @@ This service provides a high-performance, transparent networking bridge that con
 2. **Transparent Protocol Passthrough**:
    * The bridge **never fabricates** delivery ACKs, message IDs, or presence events. All status acknowledgements (`msg_ack`, `msg_direct_ack`, `room_msg_ack`) and error codes flow directly from the C++ backend.
 3. **Framing & Wire Bounding**:
-   * Outgoing frames are validated against `MAX_MESSAGE_SIZE` (2048 bytes), framed with `\n` (`protocol::DELIMITER`), and transmitted over TCP.
+   * Outgoing frames are validated against `MAX_MESSAGE_SIZE` (16,384 bytes), framed with `\n` (`protocol::DELIMITER`), and transmitted over TCP.
    * Incoming TCP streams are buffered and split on `\n` boundaries, with individual JSON lines forwarded as discrete WebSocket text messages to the browser.
 4. **Lifecycle Synchronization**:
    * When a browser tab closes or disconnects, the bridge closes the underlying TCP socket immediately, triggering the C++ server's graceful client removal, room cleanup, and `system_event`/`user_left` broadcast.
@@ -44,7 +44,7 @@ The bridge can be configured using environment variables or command-line flags:
 | **Bridge Port** | `BRIDGE_PORT` / `PORT` | `--port` | `8081` | Port the WebSocket server listens on. |
 | **TCP Host** | `TCP_HOST` | `--tcp-host` | `127.0.0.1` | Hostname or IP of the C++ TCP chat server. |
 | **TCP Port** | `TCP_PORT` | `--tcp-port` | `8080` | Port of the C++ TCP chat server. |
-| **Max Payload** | `MAX_PAYLOAD_SIZE` | *(none)* | `2048` | Maximum permissible wire frame size in bytes. |
+| **Max Payload** | `MAX_PAYLOAD_SIZE` | *(none)* | `16384` | Maximum permissible wire frame size in bytes. |
 | **Heartbeat** | `PING_INTERVAL_MS` | *(none)* | `30000` | Periodic WebSocket ping interval in milliseconds. |
 
 ---

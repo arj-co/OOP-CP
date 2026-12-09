@@ -247,7 +247,7 @@ export class ChatWebSocketBridge {
         return;
       }
 
-      // Enforce wire limit invariant (2048 bytes with trailing newline)
+      // Enforce the configured wire limit, including the trailing newline.
       const wireSize = Buffer.byteLength(messageStr, 'utf-8') + 1; // +1 for '\n'
       if (wireSize > this.config.maxPayloadSize) {
         console.warn(

@@ -47,7 +47,7 @@ export function loadConfig(): BridgeConfig {
   );
 
   const maxPayloadSize = parseInt(
-    process.env.MAX_PAYLOAD_SIZE || '2048',
+    process.env.MAX_PAYLOAD_SIZE || String(16 * 1024),
     10
   );
 
@@ -61,7 +61,7 @@ export function loadConfig(): BridgeConfig {
     bridgePort: isNaN(bridgePort) ? 8081 : bridgePort,
     tcpHost,
     tcpPort: isNaN(tcpPort) ? 8080 : tcpPort,
-    maxPayloadSize: isNaN(maxPayloadSize) ? 2048 : maxPayloadSize,
+    maxPayloadSize: isNaN(maxPayloadSize) ? 16 * 1024 : maxPayloadSize,
     pingIntervalMs: isNaN(pingIntervalMs) ? 30000 : pingIntervalMs,
   };
 }

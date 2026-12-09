@@ -18,7 +18,7 @@ JSON protocol (v1) and the original newline-delimited legacy protocol (v0).
 - Case-insensitive duplicate username rejection
 - Graceful `/quit` disconnect and server shutdown
 - Timestamped, thread-safe logging to `logs/chat.log`
-- 2048-byte wire-frame limit with stream buffering
+- 16 KiB wire-frame limit with stream buffering
 - Per-socket send serialization (no interleaved frames)
 - Cross-platform networking (Windows Winsock / POSIX sockets)
 
@@ -243,7 +243,7 @@ The full wire specification is in
 Key invariants:
 
 - Newline-delimited framing (`\n`)
-- Maximum frame size: 2048 bytes
+- Maximum frame size: 16 KiB (16,384 bytes)
 - Current structured protocol version: `1`
 - UTF-8 text with JSON escaping for embedded newlines
 - Legacy v0 registration: `<username>\n`, reply `OK\n` or an error token

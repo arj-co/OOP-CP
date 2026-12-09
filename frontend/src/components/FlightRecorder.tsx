@@ -6,6 +6,7 @@
 
 import { useState } from 'react';
 import type { ChatMessage } from '../types';
+import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 import { IcClose, IcFlightRecorder, IcCheck, IcInfo } from './icons';
 
 interface FlightRecorderProps {
@@ -232,7 +233,7 @@ export default function FlightRecorder({ message, onClose }: FlightRecorderProps
 
         <div className="fr-footer-note">
           <IcInfo size={13} />
-          <span>Local UI ID: <code>{id}</code>. Wire framing strictly bounded at 2048 bytes with <code>\n</code> delimiter.</span>
+          <span>Local UI ID: <code>{id}</code>. Wire framing strictly bounded at {MAX_WIRE_FRAME_BYTES.toLocaleString()} bytes with <code>\n</code> delimiter.</span>
         </div>
       </div>
     </aside>

@@ -37,6 +37,7 @@ SERVER_EXE = find_executable("chat_server")
 CLIENT_EXE = find_executable("chat_client")
 HOST = "127.0.0.1"
 PORT = 8080
+MAX_WIRE_BYTES = 16 * 1024
 
 class BufferedSocket:
     def __init__(self, sock=None):
@@ -322,30 +323,30 @@ def run_all_tests():
             results["Test 6: Invalid usernames are rejected"] = f"Failed (resp={r_inv})"
             print("Test 6 FAILED:", r_inv)
 
-        # Test 7: Valid messages at the size limit
+        # Test 7: A legacy message at the maximum wire-frame size is delivered intact.
         print("\n--- Test 7: Valid message at size limit ---")
-        payload_2047 = "X" * 2047 # wire size 2048 with \n
-        s1.sendall((payload_2047 + "\n").encode('utf-8'))
+        payload_at_limit = "X" * (MAX_WIRE_BYTES - 1) # one byte reserved for \n
+        s1.sendall((payload_at_limit + "\n").encode('utf-8'))
         bob_limit_msg = s2.recv_until("XXXX", timeout=3.0)
 
         expected_prefix = "[Alice]: " + ("X" * 100)
-        if expected_prefix in bob_limit_msg and len(bob_limit_msg) == len("[Alice]: ") + 2047:
+        if expected_prefix in bob_limit_msg and len(bob_limit_msg) == len("[Alice]: ") + len(payload_at_limit):
             results["Test 7: Valid messages at the size limit are handled according to the documented limit"] = "Passed"
-            print("Test 7 PASSED: 2047-char payload was delivered accurately to Bob.")
+            print(f"Test 7 PASSED: {len(payload_at_limit)}-byte payload was delivered accurately to Bob.")
         else:
             results["Test 7: Valid messages at the size limit are handled according to the documented limit"] = f"Failed (len={len(bob_limit_msg)})"
             print("Test 7 FAILED:", len(bob_limit_msg))
 
         # Test 8: Oversized messages are rejected safely
         print("\n--- Test 8: Oversized message rejection ---")
-        payload_2048 = "Y" * 2048 # wire size = 2049 bytes with \n -> exceeds MAX_MESSAGE_SIZE 2048
-        s1.sendall((payload_2048 + "\n").encode('utf-8'))
+        payload_over_limit = "Y" * MAX_WIRE_BYTES # newline makes the frame exceed the limit
+        s1.sendall((payload_over_limit + "\n").encode('utf-8'))
         bob_got_oversized = s2.recv_until("YYYY", timeout=1.0)
 
-        # Newline-free oversized input: a rogue client sending 2050 bytes without \n
+        # Newline-free oversized input must still be disconnected once the frame cap is exceeded.
         s_rogue = BufferedSocket()
         s_rogue.connect((HOST, PORT))
-        s_rogue.sendall(b"Rogue_" + b"Z" * 2050)
+        s_rogue.sendall(b"Rogue_" + b"Z" * MAX_WIRE_BYTES)
         time.sleep(0.3)
         rogue_closed = False
         try:
@@ -957,31 +958,30 @@ def run_all_tests():
             # Drain join announcement on sender
             s_esc_sender.recv_line(timeout=1.0)
 
-            # Sub-test 28A: Raw unescaped content is under 2048 bytes (980 quotes = 980 bytes),
-            # but when JSON-escaped in the broadcast envelope (1960 escaped chars + ~115 envelope > 2048),
+            # Sub-test 28A: The request fits the frame, but escaping in the broadcast envelope exceeds it.
             # the server MUST reject it with ERR_MESSAGE_TOO_LARGE and NOT leak oversized frame to listeners.
-            esc_980_content = '"' * 980
-            req_980 = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-980", "content": esc_980_content}) + "\n"
-            # Verify incoming wire payload is within 2048 limit
-            assert len(req_980.encode('utf-8')) <= 2048, f"req_980 length {len(req_980.encode('utf-8'))} unexpectedly > 2048"
+            esc_large_content = '"' * 8140
+            req_esc_large = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-large", "content": esc_large_content}) + "\n"
+            # Verify the incoming request is within the frame limit before testing expanded broadcast size.
+            assert len(req_esc_large.encode('utf-8')) <= MAX_WIRE_BYTES, f"request length {len(req_esc_large.encode('utf-8'))} unexpectedly > {MAX_WIRE_BYTES}"
 
-            s_esc_sender.sendall(req_980.encode('utf-8'))
-            resp_980_raw = s_esc_sender.recv_line(timeout=2.0)
-            resp_980 = json.loads(resp_980_raw)
+            s_esc_sender.sendall(req_esc_large.encode('utf-8'))
+            resp_esc_large_raw = s_esc_sender.recv_line(timeout=2.0)
+            resp_esc_large = json.loads(resp_esc_large_raw)
 
             # Listener must NOT receive any message because broadcast was blocked
             listener_leak = s_esc_listener.recv_line(timeout=0.6)
 
-            if (resp_980.get("type") == "error" and
-                resp_980.get("code") == "ERR_MESSAGE_TOO_LARGE" and
-                resp_980.get("id") == "req-esc-980" and
+            if (resp_esc_large.get("type") == "error" and
+                resp_esc_large.get("code") == "ERR_MESSAGE_TOO_LARGE" and
+                resp_esc_large.get("id") == "req-esc-large" and
                 listener_leak == ""):
                 t28_details.append("28A (expanding JSON envelope rejected with ERR_MESSAGE_TOO_LARGE; no listener leak) OK")
             else:
                 t28_passed = False
-                t28_details.append(f"28A failed: resp={resp_980}, listener_leak='{listener_leak[:50]}'")
+                t28_details.append(f"28A failed: resp={resp_esc_large}, listener_leak='{listener_leak[:50]}'")
 
-            # Sub-test 28B: Content with escaping that stays strictly within the 2048 wire limit is delivered
+            # Sub-test 28B: Content with escaping that stays within the enlarged wire limit is delivered.
             esc_700_content = '"' * 700
             req_700 = json.dumps({"version": 1, "type": "msg_send", "id": "req-esc-700", "content": esc_700_content}) + "\n"
             s_esc_sender.sendall(req_700.encode('utf-8'))
@@ -997,14 +997,13 @@ def run_all_tests():
                 broadcast_data.get("type") == "msg_broadcast" and
                 broadcast_data.get("from") == "EscSender" and
                 broadcast_data.get("content") == esc_700_content and
-                broadcast_wire_len <= 2048):
-                t28_details.append(f"28B (escaped content within limit delivered; wire size={broadcast_wire_len} <= 2048) OK")
+                broadcast_wire_len <= MAX_WIRE_BYTES):
+                t28_details.append(f"28B (escaped content within limit delivered; wire size={broadcast_wire_len} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t28_passed = False
                 t28_details.append(f"28B failed: resp={resp_700}, bcast_len={broadcast_wire_len}")
 
-            # Sub-test 28C: Legacy client sends 1500 quotes (1501 bytes wire <= 2048).
-            # Translated broadcast to structured listener must not exceed 2048 bytes wire limit due to defensive bounding.
+            # Sub-test 28C: A legacy quote-heavy message is preserved when its translated frame fits the new cap.
             s_esc_leg = BufferedSocket()
             s_esc_leg.connect((HOST, PORT))
             s_esc_leg.sendall(b"EscLegacy\n")
@@ -1022,11 +1021,11 @@ def run_all_tests():
             leg_bcast_wire_len = len(leg_bcast_raw.encode('utf-8')) + 1
             leg_bcast_data = json.loads(leg_bcast_raw)
 
-            if (leg_bcast_wire_len <= 2048 and
+            if (leg_bcast_wire_len <= MAX_WIRE_BYTES and
                 leg_bcast_data.get("type") == "msg_broadcast" and
                 leg_bcast_data.get("from") == "EscLegacy" and
-                isinstance(leg_bcast_data.get("content"), str)):
-                t28_details.append(f"28C (legacy high-expansion chat defensively bounded to wire size={leg_bcast_wire_len} <= 2048) OK")
+                leg_bcast_data.get("content") == '"' * 1500):
+                t28_details.append(f"28C (legacy quote-heavy message preserved; wire size={leg_bcast_wire_len} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t28_passed = False
                 t28_details.append(f"28C failed: wire_len={leg_bcast_wire_len}, data={leg_bcast_data.get('type')}")
@@ -1297,8 +1296,8 @@ def run_all_tests():
             p_clamp_raw = s_p1.recv_line(timeout=2.0)
             p_clamp_wire_size = len(p_clamp_raw.encode('utf-8')) + 1
             p_clamp_data = json.loads(p_clamp_raw)
-            if p_clamp_data.get("status") == "ok" and p_clamp_wire_size <= 2048:
-                t31_details.append(f"31E (large limit clamped safely, wire size={p_clamp_wire_size} <= 2048) OK")
+            if p_clamp_data.get("status") == "ok" and p_clamp_wire_size <= MAX_WIRE_BYTES:
+                t31_details.append(f"31E (large limit clamped safely, wire size={p_clamp_wire_size} <= {MAX_WIRE_BYTES}) OK")
             else:
                 t31_passed = False
                 t31_details.append(f"31E failed: wire_size={p_clamp_wire_size}")
@@ -1569,9 +1568,11 @@ def run_all_tests():
             s_b35.sendall((json.dumps({"version": 1, "type": "register_req", "username": "Bob35", "id": "reg-b35"}) + "\n").encode('utf-8'))
             s_b35.recv_line(timeout=2.0)
 
-            # 35A: Oversized serialized payload (> 2048 bytes due to escaping)
-            big_content = '"' * 980
-            s_a35.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35a", "to": "Bob35", "content": big_content}) + "\n").encode('utf-8'))
+            # 35A: Request fits, but its direct-message event exceeds the cap after JSON escaping.
+            big_content = '"' * 8140
+            big_request = json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35a", "to": "Bob35", "content": big_content}) + "\n"
+            assert len(big_request.encode('utf-8')) <= MAX_WIRE_BYTES
+            s_a35.sendall(big_request.encode('utf-8'))
             resp_35a = recv_matching(s_a35, ["error"], timeout=2.0)
             bob_leak = s_b35.recv_line(timeout=0.6)
             if resp_35a and resp_35a.get("code") == "ERR_MESSAGE_TOO_LARGE" and resp_35a.get("id") == "req-35a" and (bob_leak == "" or "type" not in bob_leak):
@@ -1580,7 +1581,7 @@ def run_all_tests():
                 t35_passed = False
                 t35_details.append(f"35A failed: resp={resp_35a}, leak='{bob_leak}'")
 
-            # 35B: Bounded payload that fits within 2048 bytes wire
+            # 35B: A payload that fits within the enlarged wire limit.
             fit_content = '"' * 700
             s_a35.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": "req-35b", "to": "Bob35", "content": fit_content}) + "\n").encode('utf-8'))
             ack_35b = recv_matching(s_a35, ["msg_direct_ack"], timeout=2.0)
@@ -1977,8 +1978,10 @@ def run_all_tests():
             recv_matching(s_b41, ["room_join_resp"], timeout=2.0)
             recv_matching(s_a41, ["room_user_joined"], timeout=2.0)
 
-            big_content = '"' * 980
-            s_a41.sendall((json.dumps({"version": 1, "type": "room_msg_req", "id": "req-41-big", "room": "#wire41", "content": big_content}) + "\n").encode('utf-8'))
+            big_content = '"' * 8140
+            big_request = json.dumps({"version": 1, "type": "room_msg_req", "id": "req-41-big", "room": "#wire41", "content": big_content}) + "\n"
+            assert len(big_request.encode('utf-8')) <= MAX_WIRE_BYTES
+            s_a41.sendall(big_request.encode('utf-8'))
             resp_41a = recv_matching(s_a41, ["error"], timeout=2.0)
             b_leak = s_b41.recv_line(timeout=0.5)
 
@@ -2650,23 +2653,23 @@ def run_all_tests():
             s_b51.sendall((json.dumps({"version": 1, "type": "register_req", "username": "HistBob51", "id": "reg-b51"}) + "\n").encode('utf-8'))
             recv_matching(s_b51, ["register_ack"], timeout=2.0)
 
-            # Send 6 large direct messages (~400 bytes each). Total history payload would be ~2800 bytes.
-            for i in range(6):
+            # Send 50 large direct messages so a history page exceeds the 16 KiB frame cap.
+            for i in range(50):
                 large_text = f"LargeMsg51 #{i}: " + ("x" * 380)
                 s_a51.sendall((json.dumps({"version": 1, "type": "msg_direct_req", "id": f"dm-51-{i}", "to": "HistBob51", "content": large_text}) + "\n").encode('utf-8'))
                 recv_matching(s_a51, ["msg_direct_ack"], timeout=2.0)
                 recv_matching(s_b51, ["msg_direct"], timeout=2.0)
 
-            # Request all 6 messages with limit 10
-            s_a51.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-51", "conversation_type": "direct", "with": "HistBob51", "limit": 10}) + "\n").encode('utf-8'))
+            # Request a page large enough to require dynamic packing.
+            s_a51.sendall((json.dumps({"version": 1, "type": "history_req", "id": "h-51", "conversation_type": "direct", "with": "HistBob51", "limit": 50}) + "\n").encode('utf-8'))
             raw_h51_line = s_a51.recv_line(timeout=2.0)
             wire_len = len(raw_h51_line.encode('utf-8')) + 1 # including newline
 
             h51_data = json.loads(raw_h51_line)
             msgs_packed = len(h51_data.get("messages", []))
 
-            if wire_len <= 2048 and msgs_packed < 6 and h51_data.get("has_more") is True:
-                t51_details.append(f"51 (history response dynamically packed {msgs_packed} items into {wire_len} bytes <= 2048, has_more=true) OK")
+            if wire_len <= MAX_WIRE_BYTES and 0 < msgs_packed < 50 and h51_data.get("has_more") is True:
+                t51_details.append(f"51 (history response dynamically packed {msgs_packed} items into {wire_len} bytes <= {MAX_WIRE_BYTES}, has_more=true) OK")
             else:
                 t51_passed = False
                 t51_details.append(f"51 failed: wire_len={wire_len}, msgs_packed={msgs_packed}, has_more={h51_data.get('has_more')}")

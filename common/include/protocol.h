@@ -15,8 +15,8 @@ namespace protocol {
 inline constexpr char DELIMITER = '\n';
 inline constexpr std::string_view DELIMITER_STR = "\n";
 
-// Maximum permitted message size in bytes across the wire
-inline constexpr std::size_t MAX_MESSAGE_SIZE = 2048;
+// Maximum permitted message frame size in bytes, including the trailing delimiter.
+inline constexpr std::size_t MAX_MESSAGE_SIZE = 16 * 1024;
 
 // Maximum permitted username length in characters
 inline constexpr std::size_t MAX_USERNAME_LENGTH = 32;

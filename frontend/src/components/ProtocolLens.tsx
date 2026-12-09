@@ -6,6 +6,7 @@
 
 import { useState, useMemo } from 'react';
 import type { ProtocolFrame } from '../types';
+import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 import { IcSearch, IcRefresh, IcShield, IcCheck } from './icons';
 
 interface ProtocolLensProps {
@@ -193,14 +194,14 @@ export default function ProtocolLens({ frames, onClear }: ProtocolLensProps) {
               <div className="wire-gauge-wrap">
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
                   <span>Wire Size: <strong>{activeFrame.wireBytes} bytes</strong></span>
-                  <span style={{ color: 'var(--text-secondary)' }}>Limit: 2048 bytes (newline framed)</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>Limit: {MAX_WIRE_FRAME_BYTES.toLocaleString()} bytes (newline framed)</span>
                 </div>
                 <div className="wire-gauge-bar">
                   <div
                     className="wire-gauge-fill"
                     style={{
-                      width: `${Math.min(100, (activeFrame.wireBytes / 2048) * 100)}%`,
-                      backgroundColor: activeFrame.wireBytes > 2048 ? 'var(--error)' : 'var(--accent)',
+                      width: `${Math.min(100, (activeFrame.wireBytes / MAX_WIRE_FRAME_BYTES) * 100)}%`,
+                      backgroundColor: activeFrame.wireBytes > MAX_WIRE_FRAME_BYTES ? 'var(--error)' : 'var(--accent)',
                     }}
                   />
                 </div>

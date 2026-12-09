@@ -21,9 +21,7 @@ import type {
   PresenceEvent,
   RoomLifecycleEvent,
 } from '../types';
-
-// ── Wire-size limit (2047 bytes of payload + 1 byte '\n') ──────────────────
-const MAX_WIRE_BYTES = 2047;
+import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 
 // ── Counter for correlation IDs ────────────────────────────────────────────
 let _reqCounter = 0;
@@ -264,11 +262,11 @@ export function useChatSocket(): ChatSocketAPI {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     const json = JSON.stringify(obj);
     const wireBytes = new TextEncoder().encode(json).length + 1; // +1 for '\n'
-    if (wireBytes > MAX_WIRE_BYTES) {
+    if (wireBytes > MAX_WIRE_FRAME_BYTES) {
       appendMessage({
         kind: 'error',
         sender: 'client',
-        body: `Message too large (${wireBytes} bytes > ${MAX_WIRE_BYTES} limit). Shorten your message.`,
+        body: `Message too large (${wireBytes} bytes > ${MAX_WIRE_FRAME_BYTES} limit). Shorten your message.`,
         own: false,
         protocolVersion: 1,
         persistence: 'failed',
@@ -1018,11 +1016,11 @@ export function useChatSocket(): ChatSocketAPI {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     const wireBytes = new TextEncoder().encode(raw).length + 1;
-    if (wireBytes > MAX_WIRE_BYTES) {
+    if (wireBytes > MAX_WIRE_FRAME_BYTES) {
       appendMessage({
         kind: 'error',
         sender: 'lab',
-        body: `Raw frame exceeds wire limit (${wireBytes} > ${MAX_WIRE_BYTES} bytes).`,
+        body: `Raw frame exceeds wire limit (${wireBytes} > ${MAX_WIRE_FRAME_BYTES} bytes).`,
         own: false,
         persistence: 'failed',
       });
