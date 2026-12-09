@@ -1,19 +1,25 @@
-# Protocol Specification & Compatibility Audit (Phase 4 — Task 4)
+# Protocol Specification & Compatibility Audit (Structured v1 + Phase 2 identity)
 
 **Document:** `docs/PROTOCOL_SPECIFICATION.md`  
-**Status:** Implemented and Tested (56/56 Regression Scenarios Passing)
+**Status:** Phase 4 regression suite: 56/56 passed. Phase 2 account, WSS bridge,
+and frontend integration checks also passed on 2026-12-10.
 **Applicability:** C++17 Multi-Client TCP Chat Architecture  
 
 ---
 
 ## 1. Overview and Architecture
 
-This document defines the communication protocol for the C++17 TCP Multi-Client Chat Application.
-The architecture supports two distinct operational modes over a persistent stream socket:
-1. **Legacy Protocol (v0)**: Plain text, newline-delimited commands developed in Phase 1–3.
-2. **Structured Protocol (v1)**: Self-describing, single-line JSON objects with newline-delimited framing, correlation IDs, timestamps, monotonic message sequencing, and reserved attributes for roadmap expansion (private messages, chat rooms, message persistence, and session recovery).
+**Phase 2 transport and identity rules:** Browser clients connect to the bridge
+over HTTPS/WSS. The C++ server binds to `127.0.0.1`, keeping the bridge-to-server
+TCP hop on the same machine; the console client also connects locally. Structured
+v1 clients must create an account or authenticate before chat operations.
+Legacy v0 clients receive a server-generated guest identity and are limited to
+public chat. Username-only structured `register_req` is retired and rejected.
 
-Both protocols operate over standard IPv4 TCP stream sockets with strict 16384-byte wire framing.
+This document defines the communication protocol for the C++17 Multi-Client
+Chat Application. The browser-to-bridge path uses WSS; the C++ server accepts
+TCP only on loopback. Both protocols use newline-delimited frames with a
+16384-byte wire limit.
 
 ---
 
@@ -49,9 +55,9 @@ Rather than naive string matching, the server employs an unambiguous protocol de
                     |                                 |
                     v                                 v
         [ Structured Protocol v1 ]         [ Legacy Protocol v0 ]
-        - Strips UTF-8 BOM & whitespace    - Validated as raw username
-        - Validates JSON envelope          - Rejects any '{' or symbols
-        - Malformed -> ERR_MALFORMED_MSG   - Sends OK or ERR_...
+        - Strips UTF-8 BOM & whitespace    - Initial text becomes guest request
+        - Requires account_register/login  - Server assigns Guest-N identity
+        - Username-only register rejected  - Public chat only
         - NEVER falls through to legacy    - Plain text broadcasts
 ```
 
@@ -60,7 +66,7 @@ Rather than naive string matching, the server employs an unambiguous protocol de
 2. **Opening Brace Heuristic**: Any line whose first non-whitespace character is `{` is identified as structured JSON intent.
 3. **Structured Marker Detection**: Any line containing JSON structured keys (e.g. `"version"`, `"type"`, `register_req`, `msg_send`) is identified as structured protocol.
 4. **Strict Isolation**: Once identified as an attempted structured message, the connection is locked to Structured Protocol mode. If deserialization fails or fields are invalid, the server emits a structured JSON error (`ERR_MALFORMED_MESSAGE`) and disconnects; it **never** falls through to legacy username evaluation.
-5. **Mathematical Impossibility of Legacy Misinterpretation**: Legacy usernames require `[a-zA-Z0-9_-]` (1 to 32 chars). Any JSON syntax containing `{`, `}`, `"`, `:`, `,`, ` `, or `\` automatically fails legacy username validation.
+5. Legacy v0's first line is treated only as a handshake; the server ignores it and assigns a `Guest-N` name so the client cannot claim a registered account.
 
 ### Wire Size Invariants Under JSON Escaping
 JSON string escaping expands certain characters (`"` -> `\"`, `\` -> `\\`, `\n` -> `\n`, control codes -> `\u00xx`). Consequently, a raw unescaped message under 16384 bytes can expand beyond the 16384-byte wire limit once wrapped in the serialized JSON broadcast envelope (`msg_broadcast`).
@@ -75,20 +81,34 @@ All structured messages contain:
 - `"version"`: Integer (must be `1` for Phase 4).
 - `"type"`: String identifying the message contract.
 
-### 4.1 Client Registration Request (`register_req`)
-Sent as the initial handshake packet:
-```json
-{"version": 1, "type": "register_req", "id": "req-101", "username": "Alice"}
-```
-**Validation Rules:**
-- `username`: 1 to 32 characters, matching `[a-zA-Z0-9_-]`. No spaces, newlines, or control characters.
-- Duplicate usernames are rejected case-insensitively.
+### 4.1 Account Registration and Login Requests
+The first structured frame must create an account or authenticate an existing
+account. Both requests carry a username and passphrase; the passphrase must
+never be logged or included in protocol-frame diagnostics.
 
-### 4.2 Server Registration Acknowledgement (`register_ack`)
-Sent by server upon successful registration:
+Account creation:
 ```json
-{"version": 1, "type": "register_ack", "id": "req-101", "status": "ok", "username": "Alice"}
+{"version": 1, "type": "account_register_req", "id": "req-101", "username": "Alice", "password": "long passphrase"}
 ```
+
+Existing account sign-in:
+```json
+{"version": 1, "type": "login_req", "id": "req-102", "username": "Alice", "password": "long passphrase"}
+```
+
+Usernames are 1–32 ASCII letters, digits, `_`, or `-`, and are unique without
+regard to case. New passphrases contain 8–256 UTF-8 bytes. Password hashes use
+Argon2id. Login failures do not distinguish unknown usernames from incorrect
+passphrases, and repeated failures are temporarily throttled.
+
+Successful responses use `account_register_ack` or `login_ack` and contain
+`status`, `username`, and the stable numeric `user_id`:
+```json
+{"version": 1, "type": "login_ack", "id": "req-102", "status": "ok", "username": "Alice", "user_id": 1}
+```
+
+`register_req` / `register_ack` are historical names only; the Phase 2 server
+rejects username-only registration.
 
 ### 4.3 Client Message Send (`msg_send`)
 Sent by a registered client to broadcast or route a chat message:
@@ -480,10 +500,14 @@ Fields:
 | `ERR_MALFORMED_MESSAGE` | Non-JSON text from structured client, syntax error, or unclosed string | Sends error; continues or terminates based on severity |
 | `ERR_UNSUPPORTED_VERSION` | `"version"` is not equal to `1` | Sends error; safely closes connection |
 | `ERR_UNKNOWN_TYPE` | Unrecognized `"type"` identifier | Sends error; discards unknown message |
-| `ERR_NOT_REGISTERED` | Client sent room/DM/list/history request before registering | Sends error; closes connection |
+| `ERR_AUTH_REQUIRED` | Structured client sent an operation before account registration or login | Sends error; closes connection |
+| `ERR_INVALID_CREDENTIALS` | Unknown username, wrong passphrase, or account already connected | Sends a generic error; closes connection |
+| `ERR_PASSWORD_POLICY` | New passphrase is outside 8–256 UTF-8 bytes | Sends error; closes connection |
+| `ERR_LOGIN_THROTTLED` | Too many authentication failures from the source IP | Sends error; temporarily blocks further attempts |
+| `ERR_NOT_REGISTERED` | Historical error name for a client that has not completed authentication | Sends error; closes connection |
 | `ERR_INVALID_PAGE` | Page number in query is negative | Sends error; ignores request |
 | `ERR_INVALID_USERNAME` | Username fails character or length validation rules | Sends error; closes connection |
-| `ERR_USERNAME_TAKEN` | Username matches existing client case-insensitively | Sends error; closes connection |
+| `ERR_USERNAME_TAKEN` | Account creation uses a username that already exists case-insensitively | Sends error; closes connection |
 | `ERR_EMPTY_MESSAGE` | `"content"` string is empty | Sends error; ignores message |
 | `ERR_MESSAGE_TOO_LARGE` | Wire size exceeds 16384 bytes | Sends error; drops frame or terminates rogue stream |
 | `ERR_RECIPIENT_NOT_FOUND` | Target recipient username does not exist or is offline | Sends error with correlation ID |
@@ -552,8 +576,8 @@ The complete regression suite in [tests/regression_tests.py](file:///c:/Users/ha
 | 14 | Client shutdown and /quit work without hanging | Legacy v0 | **Passed** |
 | 15 | The server can restart and accept new connections | Legacy v0 | **Passed** |
 | 16 | Logs remain timestamped and append correctly | Both | **Passed** |
-| 17 | Registration handshake remains compatible with client | Legacy v0 | **Passed** |
-| 18 | Structured client registration and ACK | Structured v1 | **Passed** |
+| 17 | Console account creation handshake works | Structured v1 | **Passed** |
+| 18 | Structured account creation and ACK | Structured v1 | **Passed** |
 | 19 | Structured client duplicate username rejection | Structured v1 | **Passed** |
 | 20 | Structured chat broadcast and message ACK with correlation IDs | Structured v1 | **Passed** |
 | 21 | Cross-protocol bidirectional broadcasting (Structured <-> Legacy) | Dual-mode | **Passed** |

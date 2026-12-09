@@ -35,8 +35,9 @@ interface ServerFrame {
   id?: string;
   // Status
   status?: 'ok' | 'error';
-  // register_ack
+  // Account registration/login acknowledgement
   username?: string;
+  user_id?: number;
   // msg_ack, msg_direct_ack, room_msg_ack
   msg_id?: string;
   to?: string;
@@ -107,7 +108,7 @@ export interface ChatSocketAPI {
   outboundBytes: number;
 
   // Connection management
-  connect(bridgeUrl: string, loginAs: string): void;
+  connect(bridgeUrl: string, loginAs: string, password: string, mode: 'login' | 'register'): void;
   disconnect(): void;
 
   // Messaging
@@ -181,7 +182,7 @@ export function useChatSocket(): ChatSocketAPI {
 
   const wsRef = useRef<WebSocket | null>(null);
   const usernameRef = useRef<string | null>(null);
-  const pendingLoginRef = useRef<string | null>(null);
+  const pendingLoginRef = useRef<{ username: string; password: string; mode: 'login' | 'register' } | null>(null);
 
   // Map from correlation id → local message id (for ACK tracking)
   const pendingAcks = useRef(new Map<string, string>());
@@ -200,14 +201,18 @@ export function useChatSocket(): ChatSocketAPI {
     rawText: string,
     bytes: number
   ) => {
+    const safeRawText = rawText.replace(
+      /("password"\s*:\s*")((?:\\.|[^"\\])*)(")/gi,
+      '$1[REDACTED]$3'
+    );
     let parsed: Record<string, unknown> | undefined;
     let protoVersion: 'v1-structured' | 'v0-legacy' | 'unknown' = 'unknown';
     let type: string | undefined;
     let correlationId: string | undefined;
-    let summary = rawText.slice(0, 80);
+    let summary = safeRawText.slice(0, 80);
 
     try {
-      parsed = JSON.parse(rawText) as Record<string, unknown>;
+      parsed = JSON.parse(safeRawText) as Record<string, unknown>;
       protoVersion = parsed.version === 1 ? 'v1-structured' : 'unknown';
       type = typeof parsed.type === 'string' ? parsed.type : undefined;
       correlationId = typeof parsed.id === 'string' ? parsed.id : undefined;
@@ -221,14 +226,14 @@ export function useChatSocket(): ChatSocketAPI {
     } catch {
       // Legacy v0 plain text or unparsed
       protoVersion = 'v0-legacy';
-      summary = `${direction === 'in' ? '←' : '→'} (v0) ${rawText.trim()}`;
+      summary = `${direction === 'in' ? '←' : '→'} (v0) ${safeRawText.trim()}`;
     }
 
     const frame: ProtocolFrame = {
       id: `frame-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       timestamp: new Date(),
       direction,
-      rawText,
+      rawText: safeRawText,
       wireBytes: bytes,
       parsed,
       protocolVersion: protoVersion,
@@ -277,7 +282,11 @@ export function useChatSocket(): ChatSocketAPI {
     ws.send(json);
     setOutboundCount(prev => prev + 1);
     setOutboundBytes(prev => prev + wireBytes);
-    recordFrame('out', json, wireBytes);
+    const frameType = typeof obj.type === 'string' ? obj.type : '';
+    const recordJson = frameType === 'login_req' || frameType === 'account_register_req'
+      ? JSON.stringify({ ...obj, password: '[REDACTED]' })
+      : json;
+    recordFrame('out', recordJson, wireBytes);
     return true;
   }, [appendMessage, recordFrame]);
 
@@ -307,7 +316,8 @@ export function useChatSocket(): ChatSocketAPI {
 
     switch (type) {
       // ── Registration ──────────────────────────────────────────────────
-      case 'register_ack': {
+      case 'account_register_ack':
+      case 'login_ack': {
         if (frame.status === 'ok' && frame.username) {
           const uname = frame.username;
           setUsername(uname);
@@ -317,7 +327,7 @@ export function useChatSocket(): ChatSocketAPI {
             sender: 'system',
             body: `Signed in as ${uname}`,
             rawPayload: raw,
-            rawType: 'register_ack',
+            rawType: type,
             correlationId: corrId,
             persistence: 'not_applicable',
           });
@@ -783,14 +793,29 @@ export function useChatSocket(): ChatSocketAPI {
   }, [appendMessage, recordFrame, sendFrame]);
 
   // ── Connect ───────────────────────────────────────────────────────────
-  const connect = useCallback((bridgeUrl: string, loginAs: string) => {
-    if (wsRef.current &&
-        (wsRef.current.readyState === WebSocket.OPEN ||
-         wsRef.current.readyState === WebSocket.CONNECTING)) {
+  const connect = useCallback((bridgeUrl: string, loginAs: string, password: string, mode: 'login' | 'register') => {
+    const credentials = { username: loginAs, password, mode };
+    const makeAuthFrame = () => ({
+      version: 1,
+      type: credentials.mode === 'register' ? 'account_register_req' : 'login_req',
+      id: makeId(),
+      username: credentials.username,
+      password: credentials.password,
+    });
+
+    if (wsRef.current?.readyState === WebSocket.CONNECTING) {
       return;
     }
 
-    pendingLoginRef.current = loginAs;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (!usernameRef.current) {
+        sendFrame(makeAuthFrame());
+        credentials.password = '';
+      }
+      return;
+    }
+
+    pendingLoginRef.current = credentials;
     seenMsgIds.current.clear();
     pendingAcks.current.clear();
 
@@ -803,10 +828,11 @@ export function useChatSocket(): ChatSocketAPI {
       setConnectedAt(new Date());
       appendMessage({ kind: 'system', sender: 'system', body: 'Connected to bridge' });
 
-      const uname = pendingLoginRef.current;
-      if (uname) {
+      const credentials = pendingLoginRef.current;
+      if (credentials) {
         pendingLoginRef.current = null;
-        sendFrame({ version: 1, type: 'register_req', id: makeId(), username: uname });
+        sendFrame({ version: 1, type: credentials.mode === 'register' ? 'account_register_req' : 'login_req', id: makeId(), username: credentials.username, password: credentials.password });
+        credentials.password = '';
       }
     });
 
@@ -827,6 +853,7 @@ export function useChatSocket(): ChatSocketAPI {
       }
       setUsername(null);
       usernameRef.current = null;
+      pendingLoginRef.current = null;
       appendMessage({
         kind: 'system',
         sender: 'system',

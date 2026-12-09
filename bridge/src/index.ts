@@ -11,7 +11,7 @@ async function main() {
   console.log('====================================================');
   console.log('   TCP CHAT SYSTEM - WEBSOCKET BRIDGE SERVICE       ');
   console.log('====================================================');
-  console.log(`Bridge listening on:   ws://${config.bridgeHost}:${config.bridgePort}`);
+  console.log(`Secure bridge on:       wss://${config.bridgeHost}:${config.bridgePort}`);
   console.log(`TCP chat target:       ${config.tcpHost}:${config.tcpPort}`);
   console.log(`Max wire payload size: ${config.maxPayloadSize} bytes`);
   console.log('====================================================\n');

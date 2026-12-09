@@ -10,6 +10,90 @@
 #include <cstring>
 #include <cstdint>
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+class AuthThrottle {
+public:
+    bool isBlocked(const std::string& address) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = attempts_.find(address);
+        if (it == attempts_.end()) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (it->second.blockedUntil > now) return true;
+        if (now - it->second.windowStart >= std::chrono::minutes(1)) {
+            attempts_.erase(it);
+            return false;
+        }
+        if (it->second.blockedUntil != std::chrono::steady_clock::time_point{} &&
+            it->second.blockedUntil <= now) {
+            it->second.blockedUntil = {};
+            it->second.failures = 0;
+        }
+        return false;
+    }
+
+    void recordFailure(const std::string& address) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        if (attempts_.size() > 4096) {
+            for (auto it = attempts_.begin(); it != attempts_.end();) {
+                const bool expired = now - it->second.windowStart >= std::chrono::minutes(1) &&
+                    it->second.blockedUntil <= now;
+                if (expired) it = attempts_.erase(it);
+                else ++it;
+            }
+        }
+        auto& item = attempts_[address];
+        if (now - item.windowStart >= std::chrono::minutes(1)) {
+            item = AttemptWindow{};
+            item.windowStart = now;
+        }
+        if (++item.failures >= 5) {
+            item.blockedUntil = now + std::chrono::seconds(30);
+        }
+    }
+
+    void clear(const std::string& address) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        attempts_.erase(address);
+    }
+
+private:
+    struct AttemptWindow {
+        std::chrono::steady_clock::time_point windowStart{std::chrono::steady_clock::now()};
+        std::chrono::steady_clock::time_point blockedUntil{};
+        unsigned int failures{0};
+    };
+    std::mutex mutex_;
+    std::unordered_map<std::string, AttemptWindow> attempts_;
+};
+
+AuthThrottle g_authThrottle;
+
+void eraseSecret(std::string& secret) noexcept {
+    volatile char* bytes = secret.empty() ? nullptr : secret.data();
+    for (std::size_t i = 0; i < secret.size(); ++i) bytes[i] = 0;
+    secret.clear();
+}
+
+class SecretWiper {
+public:
+    explicit SecretWiper(std::string& value) : value_(value) {}
+    ~SecretWiper() { eraseSecret(value_); }
+
+private:
+    std::string& value_;
+};
+
+bool isIpLiteral(const std::string& address) {
+    in_addr ipv4{};
+    in6_addr ipv6{};
+    return inet_pton(AF_INET, address.c_str(), &ipv4) == 1 ||
+           inet_pton(AF_INET6, address.c_str(), &ipv6) == 1;
+}
+}
 
 Server::Server(int port, std::string dbPath)
     : m_port(port),
@@ -144,10 +228,12 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
     }
     int clientPort = ntohs(clientAddr.sin_port);
     std::string clientEndpoint = std::string(ipBuffer) + ":" + std::to_string(clientPort);
+    const std::string remoteHost = ipBuffer;
 
     std::string receiveBuffer;
     bool isRegistered = false;
     std::string registeredUsername;
+    int64_t registeredUserId = 0;
     bool userRequestedQuit = false;
     protocol::ProtocolVersion clientProto = protocol::ProtocolVersion::LEGACY_V0;
     ClientInfo myClientInfo;
@@ -201,12 +287,14 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                     }
                 }
 
-                // First message must be interpreted as username registration
+                // The first frame must authenticate a structured account or start a legacy guest session.
                 if (!isRegistered) {
                     if (protocol::StructuredMessage::isAttemptedStructured(line)) {
                         // Structured Protocol (v1) Registration
                         clientProto = protocol::ProtocolVersion::STRUCTURED_V1;
+                        SecretWiper wipeStructuredLine(line);
                         protocol::StructuredMessage reqMsg;
+                        SecretWiper wipePassword(reqMsg.password);
                         std::string parseErr;
                         if (!protocol::StructuredMessage::deserialize(line, reqMsg, parseErr)) {
                             m_logger.warning("Structured registration rejected: JSON parse error (" + parseErr + ") from " + clientEndpoint);
@@ -216,6 +304,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             shouldExit = true;
                             break;
                         }
+                        eraseSecret(line);
 
                         if (reqMsg.version != protocol::CURRENT_VERSION) {
                             m_logger.warning("Structured registration rejected: unsupported version " + std::to_string(reqMsg.version) + " from " + clientEndpoint);
@@ -226,75 +315,114 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             break;
                         }
 
-                        if (reqMsg.type != protocol::TYPE_REGISTER_REQ) {
-                            m_logger.warning("Structured registration rejected: expected register_req but got " + reqMsg.type + " from " + clientEndpoint);
-                            bool isOpRequiringReg = (reqMsg.type == protocol::TYPE_USER_LIST_REQ ||
-                                                     reqMsg.type == protocol::TYPE_MSG_DIRECT_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_CREATE_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_JOIN_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_LEAVE_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_LIST_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_MEMBERS_REQ ||
-                                                     reqMsg.type == protocol::TYPE_ROOM_MSG_REQ ||
-                                                     reqMsg.type == protocol::TYPE_HISTORY_REQ);
-                            std::string errCode = isOpRequiringReg ? std::string(protocol::ERR_NOT_REGISTERED)
-                                                                   : std::string(protocol::ERR_UNKNOWN_TYPE);
-                            std::string errDetail = isOpRequiringReg ? "Client must register before performing operations"
-                                                                     : "Expected register_req";
+                        if (reqMsg.type != protocol::TYPE_ACCOUNT_REGISTER_REQ && reqMsg.type != protocol::TYPE_LOGIN_REQ) {
                             auto errResp = protocol::StructuredMessage::createError(
-                                errCode, errDetail, reqMsg.id);
+                                protocol::ERR_AUTH_REQUIRED, "Create an account or log in before using chat", reqMsg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
+                            shouldExit = true;
+                            break;
+                        }
+                        const std::string authAddress = isIpLiteral(reqMsg.clientIp)
+                            ? reqMsg.clientIp : remoteHost;
+                        if (g_authThrottle.isBlocked(authAddress)) {
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_LOGIN_THROTTLED, "Too many attempts. Wait 30 seconds and try again.", reqMsg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
+                            shouldExit = true;
+                            break;
+                        }
+                        std::string validationError;
+                        if (!reqMsg.validate(validationError)) {
+                            const bool badName = !protocol::isValidUsername(reqMsg.username);
+                            const bool badPassword = reqMsg.password.empty() || reqMsg.password.size() > 256 ||
+                                (reqMsg.type == protocol::TYPE_ACCOUNT_REGISTER_REQ && reqMsg.password.size() < 8);
+                            const bool isAccountCreation = reqMsg.type == protocol::TYPE_ACCOUNT_REGISTER_REQ;
+                            const std::string errorCode = badName ? std::string(protocol::ERR_INVALID_USERNAME)
+                                : (badPassword ? (isAccountCreation ? std::string(protocol::ERR_PASSWORD_POLICY)
+                                                                   : std::string(protocol::ERR_INVALID_CREDENTIALS))
+                                               : std::string(protocol::ERR_MALFORMED_MESSAGE));
+                            eraseSecret(reqMsg.password);
+                            auto errResp = protocol::StructuredMessage::createError(errorCode, validationError, reqMsg.id);
                             ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
                             shouldExit = true;
                             break;
                         }
 
-                        std::string username = reqMsg.username;
+                        const bool isAccountCreation = reqMsg.type == protocol::TYPE_ACCOUNT_REGISTER_REQ;
+                        std::string username;
+                        int64_t userId = 0;
+                        std::string storeErr;
+                        AccountResult accountResult = isAccountCreation
+                            ? m_messageStore.createAccount(reqMsg.username, reqMsg.password, userId, username, storeErr)
+                            : m_messageStore.authenticate(reqMsg.username, reqMsg.password, userId, username, storeErr);
+                        if (accountResult != AccountResult::SUCCESS) {
+                            g_authThrottle.recordFailure(authAddress);
+                            std::string errorCode;
+                            std::string errorDetail;
+                            if (accountResult == AccountResult::USERNAME_TAKEN) {
+                                errorCode = std::string(protocol::ERR_USERNAME_TAKEN);
+                                errorDetail = "That username is unavailable";
+                            } else if (accountResult == AccountResult::INVALID_USERNAME) {
+                                errorCode = std::string(protocol::ERR_INVALID_USERNAME);
+                                errorDetail = "Username must be 1–32 letters, digits, '_' or '-'";
+                            } else if (accountResult == AccountResult::INVALID_PASSWORD) {
+                                errorCode = std::string(protocol::ERR_PASSWORD_POLICY);
+                                errorDetail = "Password must be 8–256 UTF-8 bytes";
+                            } else if (!isAccountCreation && (accountResult == AccountResult::INVALID_CREDENTIALS ||
+                                                              accountResult == AccountResult::USERNAME_TAKEN)) {
+                                errorCode = std::string(protocol::ERR_INVALID_CREDENTIALS);
+                                errorDetail = "Username or password is incorrect";
+                            } else {
+                                errorCode = std::string(protocol::ERR_STORAGE_ERROR);
+                                errorDetail = "Unable to complete account request";
+                                m_logger.error("Account operation failed from " + clientEndpoint + ": " + storeErr);
+                            }
+                            auto errResp = protocol::StructuredMessage::createError(errorCode, errorDetail, reqMsg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
+                            shouldExit = true;
+                            break;
+                        }
+
                         RegistrationResult res = m_clientManager.registerClient(
-                            clientSocket, username, clientAddr, isClosed, protocol::ProtocolVersion::STRUCTURED_V1);
-
-                        if (res == RegistrationResult::INVALID_USERNAME) {
-                            m_logger.warning("Structured registration rejected: invalid username '" + username + "' (" + clientEndpoint + ")");
-                            auto errResp = protocol::StructuredMessage::createError(
-                                protocol::ERR_INVALID_USERNAME, "Invalid username format", reqMsg.id);
-                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
-                            shouldExit = true;
-                            break;
-                        } else if (res == RegistrationResult::DUPLICATE_USERNAME) {
-                            m_logger.warning("Structured registration rejected: duplicate username '" + username + "' (" + clientEndpoint + ")");
-                            auto errResp = protocol::StructuredMessage::createError(
-                                protocol::ERR_USERNAME_TAKEN, "Username '" + username + "' is already taken", reqMsg.id);
-                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
-                            shouldExit = true;
-                            break;
-                        } else if (res != RegistrationResult::SUCCESS) {
-                            m_logger.error("Failed to register structured client: " + username + " (" + clientEndpoint + ")");
-                            auto errResp = protocol::StructuredMessage::createError(
-                                protocol::ERR_INVALID_USERNAME, "Registration failed", reqMsg.id);
+                            clientSocket, username, clientAddr, isClosed,
+                            protocol::ProtocolVersion::STRUCTURED_V1, userId);
+                        if (res != RegistrationResult::SUCCESS) {
+                            g_authThrottle.recordFailure(authAddress);
+                            const std::string errorCode = isAccountCreation
+                                ? std::string(protocol::ERR_USERNAME_TAKEN)
+                                : std::string(protocol::ERR_INVALID_CREDENTIALS);
+                            const std::string detail = isAccountCreation
+                                ? "That username is unavailable"
+                                : "Username or password is incorrect";
+                            auto errResp = protocol::StructuredMessage::createError(errorCode, detail, reqMsg.id);
                             ClientManager::sendAll(clientSocket, errResp.serializeWire(), clientEndpoint, &m_logger);
                             shouldExit = true;
                             break;
                         }
 
-                        // Registration succeeded (pending activation)
                         isRegistered = true;
+                        g_authThrottle.clear(authAddress);
                         registeredUsername = username;
+                        registeredUserId = userId;
                         m_clientManager.getClientInfo(clientSocket, myClientInfo);
-
-                        // Send register_ack before the client becomes visible to broadcasts
-                        auto ack = protocol::StructuredMessage::createRegisterAck(registeredUsername, reqMsg.id);
+                        const std::string ackType = isAccountCreation
+                            ? std::string(protocol::TYPE_ACCOUNT_REGISTER_ACK)
+                            : std::string(protocol::TYPE_LOGIN_ACK);
+                        auto ack = protocol::StructuredMessage::createAccountAck(
+                            ackType, registeredUserId, registeredUsername, reqMsg.id);
                         if (!ClientManager::sendAll(clientSocket, ack.serializeWire(), registeredUsername, &m_logger)) {
-                            m_logger.error("Failed to send register_ack to " + registeredUsername);
+                            m_logger.error("Failed to send authentication acknowledgement to " + registeredUsername);
                             shouldExit = true;
                             break;
                         }
-
                         if (!m_clientManager.activateClient(clientSocket)) {
-                            m_logger.error("Failed to activate structured client " + registeredUsername);
+                            m_logger.error("Failed to activate authenticated client " + registeredUsername);
                             shouldExit = true;
                             break;
                         }
 
-                        m_logger.info("User registered (Structured v1): " + registeredUsername + " (" + clientEndpoint + ")");
+                        m_logger.info(std::string(isAccountCreation ? "Account created and logged in: " : "User logged in: ") +
+                                      registeredUsername + " (" + clientEndpoint + ")");
                         m_logger.info("User joined: " + registeredUsername);
 
                         // Broadcast join notification to all other clients
@@ -307,27 +435,29 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         continue;
                     } else {
-                        // Legacy Protocol (v0) Registration
+                        // Legacy v0 is accepted only as a server-assigned guest for public chat.
                         clientProto = protocol::ProtocolVersion::LEGACY_V0;
+                        static std::atomic<uint64_t> guestSequence{0};
+                        const std::string guestName = "Guest-" + std::to_string(++guestSequence);
                         RegistrationResult res = m_clientManager.registerClient(
-                            clientSocket, line, clientAddr, isClosed, protocol::ProtocolVersion::LEGACY_V0);
+                            clientSocket, guestName, clientAddr, isClosed, protocol::ProtocolVersion::LEGACY_V0, 0);
 
                         if (res == RegistrationResult::INVALID_USERNAME) {
-                            m_logger.warning("Client registration rejected: invalid username '" + line + "' (" + clientEndpoint + ")");
+                            m_logger.warning("Legacy guest registration rejected from " + clientEndpoint);
                             std::string resp = std::string(protocol::RESP_ERR_INVALID_USERNAME) + protocol::DELIMITER;
                             ClientManager::sendAll(clientSocket, resp, clientEndpoint, &m_logger);
                             shouldExit = true;
                             break;
                         }
                         else if (res == RegistrationResult::DUPLICATE_USERNAME) {
-                            m_logger.warning("Client registration rejected: duplicate username '" + line + "' (" + clientEndpoint + ")");
+                            m_logger.warning("Legacy guest registration rejected from " + clientEndpoint);
                             std::string resp = std::string(protocol::RESP_ERR_USERNAME_TAKEN) + protocol::DELIMITER;
                             ClientManager::sendAll(clientSocket, resp, clientEndpoint, &m_logger);
                             shouldExit = true;
                             break;
                         }
                         else if (res != RegistrationResult::SUCCESS) {
-                            m_logger.error("Failed to register client: " + line + " (" + clientEndpoint + ")");
+                            m_logger.error("Failed to register legacy guest (" + clientEndpoint + ")");
                             std::string resp = std::string(protocol::RESP_ERR_INVALID_USERNAME) + protocol::DELIMITER;
                             ClientManager::sendAll(clientSocket, resp, clientEndpoint, &m_logger);
                             shouldExit = true;
@@ -336,7 +466,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         // Registration succeeded (pending activation)
                         isRegistered = true;
-                        registeredUsername = line;
+                        registeredUsername = guestName;
                         m_clientManager.getClientInfo(clientSocket, myClientInfo);
 
                         // Send OK acknowledgement directly to the registering client
@@ -427,7 +557,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Persist to SQLite BEFORE sending ACK or broadcasting
                         std::string msgId;
                         std::string storeErr;
-                        if (!m_messageStore.storePublicMessage(registeredUsername, msg.content, nowSec, msgId, storeErr)) {
+                        if (!m_messageStore.storePublicMessage(registeredUsername, registeredUserId, msg.content, nowSec, msgId, storeErr)) {
                             m_logger.error("Failed to persist public message from " + registeredUsername + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist message", msg.id);
@@ -558,7 +688,9 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Persist to SQLite BEFORE delivering to recipient socket or returning ACK
                         std::string msgId;
                         std::string storeErr;
-                        if (!m_messageStore.storeDirectMessage(registeredUsername, recipientInfo.username, msg.content, nowSec, msgId, storeErr)) {
+                        if (!m_messageStore.storeDirectMessage(registeredUsername, registeredUserId,
+                                                               recipientInfo.username, recipientInfo.userId,
+                                                               msg.content, nowSec, msgId, storeErr)) {
                             m_logger.error("Failed to persist direct message from " + registeredUsername + " to " + recipientInfo.username + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist direct message", msg.id);
@@ -747,7 +879,8 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Persist to SQLite BEFORE sending ACK or broadcasting
                         std::string msgId;
                         std::string storeErr;
-                        if (!m_messageStore.storeRoomMessage(registeredUsername, canonRoom, roomInstanceId, msg.content, nowSec, msgId, storeErr)) {
+                        if (!m_messageStore.storeRoomMessage(registeredUsername, registeredUserId,
+                                                             canonRoom, roomInstanceId, msg.content, nowSec, msgId, storeErr)) {
                             m_logger.error("Failed to persist room message from " + registeredUsername + " to " + canonRoom + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist room message", msg.id);
@@ -898,7 +1031,15 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                                 continue;
                             }
 
-                            if (!m_messageStore.getDirectHistory(registeredUsername, msg.withUser, limit, msg.beforeId, msg.afterId, retrievedItems, hasMore, storeErr)) {
+                            int64_t peerUserId = 0;
+                            std::string canonicalPeer;
+                            if (!m_messageStore.findAccount(msg.withUser, peerUserId, canonicalPeer, storeErr)) {
+                                auto errResp = protocol::StructuredMessage::createError(
+                                    protocol::ERR_INVALID_CONVERSATION, "That conversation is unavailable", msg.id);
+                                ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                                continue;
+                            }
+                            if (!m_messageStore.getDirectHistory(registeredUserId, peerUserId, limit, msg.beforeId, msg.afterId, retrievedItems, hasMore, storeErr)) {
                                 m_logger.error("Failed to query direct history between " + registeredUsername + " and " + msg.withUser + ": " + storeErr);
                                 auto errResp = protocol::StructuredMessage::createError(
                                     protocol::ERR_STORAGE_ERROR, "Storage failure while retrieving history", msg.id);
@@ -1006,7 +1147,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                     std::string msgId;
                     std::string storeErr;
-                    if (!m_messageStore.storePublicMessage(registeredUsername, line, nowSec, msgId, storeErr)) {
+                    if (!m_messageStore.storePublicMessage(registeredUsername, registeredUserId, line, nowSec, msgId, storeErr)) {
                         m_logger.error("Failed to persist legacy message from " + registeredUsername + ": " + storeErr);
                         continue;
                     }
@@ -1121,17 +1262,18 @@ bool Server::initializeSocket() {
         m_logger.warning("setsockopt(SO_REUSEADDR) failed with error code: " + std::to_string(netGetLastError()));
     }
 
-    // Configure the server address structure to listen on all local network interfaces (0.0.0.0)
+    // Keep the C++ backend private to this machine. Browser clients reach it through
+    // the TLS-protected WSS bridge; the bridge-to-server TCP hop stays on loopback.
     std::memset(&m_serverAddr, 0, sizeof(m_serverAddr));
     m_serverAddr.sin_family = AF_INET;
-    m_serverAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    m_serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     m_serverAddr.sin_port = htons(static_cast<uint16_t>(m_port));
 
     return true;
 }
 
 bool Server::bindSocket() {
-    // Bind the listening socket to port 8080 on 0.0.0.0
+    // Bind the backend only on loopback; never expose credential-bearing TCP to the LAN.
     int result = bind(m_serverSocket, reinterpret_cast<SOCKADDR*>(&m_serverAddr), sizeof(m_serverAddr));
     if (result == SOCKET_ERROR) {
         int err = netGetLastError();

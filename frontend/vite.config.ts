@@ -1,23 +1,23 @@
+import fs from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-// https://vite.dev/config/
-export default defineConfig({
-  plugins: [react()],
-  server: {
-    host: true,       // Bind to 0.0.0.0 so LAN devices can connect (not just localhost)
-    port: 5173,
-    strictPort: true, // Fail fast if 5173 is taken — avoids silent port changes
-    proxy: {
-      // All browsers (local and remote) connect to ws://<host>:5173/ws.
-      // Vite proxies the WebSocket upgrade to the bridge on localhost:8081.
-      // This means only port 5173 needs to be open in the firewall — not 8081.
-      '/ws': {
-        target: 'ws://localhost:8081',
-        ws: true,
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/ws/, ''),
-      },
+export default defineConfig(({ command }) => {
+  const certPath = process.env.VITE_TLS_CERT || process.env.BRIDGE_TLS_CERT
+  const keyPath = process.env.VITE_TLS_KEY || process.env.BRIDGE_TLS_KEY
+  if (command === 'serve' && (!certPath || !keyPath)) {
+    throw new Error('HTTPS is required. Set VITE_TLS_CERT and VITE_TLS_KEY (or BRIDGE_TLS_CERT and BRIDGE_TLS_KEY).')
+  }
+
+  return {
+    plugins: [react()],
+    server: {
+      host: true,
+      port: 5173,
+      strictPort: true,
+      https: certPath && keyPath
+        ? { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath), minVersion: 'TLSv1.2' }
+        : undefined,
     },
-  },
+  }
 })

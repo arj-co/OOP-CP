@@ -1,5 +1,11 @@
 # React + TypeScript + Vite
 
+The LAN development server requires HTTPS and the chat bridge requires WSS.
+Set `VITE_TLS_CERT` and `VITE_TLS_KEY` before `npm run dev`, and set the
+matching `BRIDGE_TLS_CERT` and `BRIDGE_TLS_KEY` for the bridge. Account setup,
+certificate trust, and local demo steps are in
+[`docs/PHASE2_SETUP.md`](../docs/PHASE2_SETUP.md).
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

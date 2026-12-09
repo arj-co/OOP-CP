@@ -6,8 +6,8 @@
  * and WebSocket bridge, runs all 24 tests, and cleanly shuts down.
  *
  * Test plan:
- *   T1  Connect session A — must receive register_ack
- *   T2  Connect session B — must receive register_ack
+ *   T1  Connect session A — must receive account_register_ack
+ *   T2  Connect session B — must receive account_register_ack
  *   T3  Session A sends public msg — A receives msg_ack; B receives msg_broadcast
  *   T4  msg_ack correlation ID matches sent request ID
  *   T5  Session B sends public msg — B receives msg_ack; A receives msg_broadcast
@@ -37,6 +37,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { ChatWebSocketBridge } from '../../bridge/dist/bridge.js';
+import { createTestTlsFiles, TestTlsFiles } from '../../bridge/test/tls-fixture.js';
 
 let BRIDGE = process.env.BRIDGE_URL ?? '';
 const TIMEOUT_MS = 5000;
@@ -45,6 +46,7 @@ const WS_PORT = 8095;
 
 let serverProc: ChildProcess | null = null;
 let bridgeInstance: ChatWebSocketBridge | null = null;
+let tlsFiles: TestTlsFiles | null = null;
 const DB_FILE = path.resolve(process.cwd(), '..', 'frontend_test.db');
 
 function findServerExe(): string {
@@ -70,7 +72,7 @@ class Session {
   waiters: Array<(frame: Record<string, unknown>) => boolean> = [];
 
   constructor(public label: string, url: string = BRIDGE) {
-    this.ws = new WebSocket(url);
+    this.ws = new WebSocket(url, { rejectUnauthorized: false });
     this.ws.on('message', (raw: Buffer) => {
       const text = raw.toString('utf-8').trim();
       try {
@@ -97,7 +99,12 @@ class Session {
   }
 
   send(obj: Record<string, unknown>) {
-    this.ws.send(JSON.stringify(obj));
+    const frame = { ...obj };
+    if (frame.type === 'register_req') {
+      frame.type = 'account_register_req';
+      frame.password = 'IntegrationPassword123';
+    }
+    this.ws.send(JSON.stringify(frame));
   }
 
   /** Wait for a frame matching predicate */
@@ -149,6 +156,8 @@ function assert(cond: boolean, msg: string) {
 
 async function setup() {
   if (!BRIDGE) {
+    const testTls = createTestTlsFiles();
+    tlsFiles = testTls;
     const serverExe = findServerExe();
     if (fs.existsSync(DB_FILE)) {
       try { fs.unlinkSync(DB_FILE); } catch {}
@@ -171,11 +180,13 @@ async function setup() {
       bridgeHost: '127.0.0.1',
       tcpPort: TCP_PORT,
       tcpHost: '127.0.0.1',
-      maxPayloadBytes: 16 * 1024,
+      maxPayloadSize: 16 * 1024,
       pingIntervalMs: 30000,
+      tlsCertPath: testTls.certificate,
+      tlsKeyPath: testTls.privateKey,
     });
     await bridgeInstance.start();
-    BRIDGE = `ws://127.0.0.1:${WS_PORT}`;
+    BRIDGE = `wss://127.0.0.1:${WS_PORT}`;
   }
 }
 
@@ -194,6 +205,8 @@ async function teardown() {
   if (fs.existsSync(DB_FILE)) {
     try { fs.unlinkSync(DB_FILE); } catch {}
   }
+  tlsFiles?.cleanup();
+  tlsFiles = null;
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -216,7 +229,7 @@ async function runTests() {
       await sesA.waitOpen();
       const id = makeId();
       sesA.send({ version: 1, type: 'register_req', id, username: 'test_alice' });
-      const ack = await sesA.waitFor(f => f.type === 'register_ack', 'register_ack');
+      const ack = await sesA.waitFor(f => f.type === 'account_register_ack', 'account_register_ack');
       assert(ack.status === 'ok', `status=${ack.status}`);
       assert(ack.username === 'test_alice', `username=${ack.username}`);
       assert(ack.id === id, `correlation id mismatch: sent=${id} got=${ack.id}`);
@@ -226,7 +239,7 @@ async function runTests() {
       await sesB.waitOpen();
       const id = makeId();
       sesB.send({ version: 1, type: 'register_req', id, username: 'test_bob' });
-      const ack = await sesB.waitFor(f => f.type === 'register_ack', 'register_ack');
+      const ack = await sesB.waitFor(f => f.type === 'account_register_ack', 'account_register_ack');
       assert(ack.status === 'ok', `status=${ack.status}`);
       assert(ack.username === 'test_bob', `username=${ack.username}`);
     });
@@ -403,7 +416,7 @@ async function runTests() {
       const sesObserver = new Session('Observer', BRIDGE);
       await sesObserver.waitOpen();
       sesObserver.send({ version: 1, type: 'register_req', id: makeId(), username: 'observer_user' });
-      await sesObserver.waitFor(f => f.type === 'register_ack', 'register_ack');
+      await sesObserver.waitFor(f => f.type === 'account_register_ack', 'account_register_ack');
 
       const id = makeId();
       sesObserver.send({ version: 1, type: 'room_members_req', id, room: testRoom, page: 1, limit: 50 });

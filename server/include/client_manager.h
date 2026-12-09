@@ -18,6 +18,7 @@
 struct ClientInfo {
     SOCKET socket{INVALID_SOCKET};
     std::string username;
+    int64_t userId{0}; // Zero is reserved for a restricted legacy guest.
     sockaddr_in address{};
     std::shared_ptr<std::mutex> sendMutex{std::make_shared<std::mutex>()};
     std::shared_ptr<std::atomic<bool>> isClosed{std::make_shared<std::atomic<bool>>(false)};
@@ -52,7 +53,7 @@ public:
     // Thread-safe atomic validation, duplicate check (case-insensitive), and registration.
     // The client starts in a pending (inactive) state and must be activated with
     // activateClient() after its registration ACK has been sent.
-    RegistrationResult registerClient(SOCKET socket, const std::string& username, const sockaddr_in& address, std::shared_ptr<std::atomic<bool>> isClosed = nullptr, protocol::ProtocolVersion protocolVersion = protocol::ProtocolVersion::LEGACY_V0);
+    RegistrationResult registerClient(SOCKET socket, const std::string& username, const sockaddr_in& address, std::shared_ptr<std::atomic<bool>> isClosed = nullptr, protocol::ProtocolVersion protocolVersion = protocol::ProtocolVersion::LEGACY_V0, int64_t userId = 0);
 
     // Thread-safe activation of a pending client after its registration ACK was sent.
     bool activateClient(SOCKET socket);

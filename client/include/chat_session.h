@@ -20,6 +20,9 @@ public:
         Success,
         UsernameTaken,
         InvalidUsername,
+        InvalidCredentials,
+        PasswordPolicy,
+        Throttled,
         ConnectionFailed,
         UnexpectedError
     };
@@ -29,8 +32,11 @@ public:
     ChatSession(const ChatSession&) = delete;
     ChatSession& operator=(const ChatSession&) = delete;
 
-    // Sends a structured register_req and waits for register_ack / error.
-    RegistrationOutcome registerUser(const std::string& username, std::string& detail);
+    // Sends a password account registration/login request and waits for its acknowledgement.
+    RegistrationOutcome authenticateUser(const std::string& username,
+                                         std::string& password,
+                                         bool createAccount,
+                                         std::string& detail);
 
     // Processes one console line. Returns false when the client should exit.
     bool handleCommand(const std::string& line);

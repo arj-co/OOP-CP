@@ -41,6 +41,9 @@ struct StructuredMessage {
     std::string detail;      // Human-readable detail or explanation
     std::string event;       // System event category ("join", "leave", "system")
     std::string username;    // Subject username for registration / user events
+    std::string password;    // Present only on account_register_req / login_req; never log or echo it
+    std::string clientIp;    // Bridge-injected peer IP for server-side authentication throttling
+    int64_t userId{0};       // Stable server-assigned account ID
     std::vector<std::string> users;   // Active username list for user_list_resp
     std::vector<std::string> rooms;   // Active room list for room_list_resp
     std::vector<std::string> members; // Active member list for room_members_resp
@@ -78,6 +81,11 @@ struct StructuredMessage {
         if (!detail.empty()) obj.set("detail", json::JsonValue(detail));
         if (!event.empty()) obj.set("event", json::JsonValue(event));
         if (!username.empty()) obj.set("username", json::JsonValue(username));
+        if (!password.empty() &&
+            (type == TYPE_ACCOUNT_REGISTER_REQ || type == TYPE_LOGIN_REQ)) {
+            obj.set("password", json::JsonValue(password));
+        }
+        if (userId > 0) obj.set("user_id", json::JsonValue(userId));
         if (timestamp != 0) obj.set("timestamp", json::JsonValue(timestamp));
 
         if (page > 0) obj.set("page", json::JsonValue(page));
@@ -263,6 +271,9 @@ struct StructuredMessage {
         outMsg.detail = root.getString("detail");
         outMsg.event = root.getString("event");
         outMsg.username = root.getString("username");
+        outMsg.password = root.getString("password");
+        outMsg.clientIp = root.getString("client_ip");
+        outMsg.userId = root.getInt("user_id", 0);
         outMsg.timestamp = root.getInt("timestamp", 0);
 
         outMsg.page = static_cast<int>(root.getInt("page", 0));
@@ -352,15 +363,27 @@ struct StructuredMessage {
             return false;
         }
 
-        if (type == TYPE_REGISTER_REQ) {
+        if (type == TYPE_ACCOUNT_REGISTER_REQ || type == TYPE_LOGIN_REQ) {
             if (username.empty()) {
-                outErr = "Registration request requires non-empty 'username'";
+                outErr = "Authentication request requires non-empty 'username'";
                 return false;
             }
             if (!isValidUsername(username)) {
                 outErr = "Invalid username format";
                 return false;
             }
+            if (password.empty() || password.size() > 256) {
+                outErr = "Password must contain 1 to 256 UTF-8 bytes";
+                return false;
+            }
+        } else if (type == TYPE_ACCOUNT_REGISTER_ACK || type == TYPE_LOGIN_ACK) {
+            if (status != STATUS_OK || username.empty() || userId <= 0) {
+                outErr = "Authentication acknowledgement requires status, username, and user_id";
+                return false;
+            }
+        } else if (type == TYPE_REGISTER_REQ) {
+            outErr = "Username-only registration is not supported";
+            return false;
         } else if (type == TYPE_REGISTER_ACK) {
             if (status != STATUS_OK) {
                 outErr = "Registration acknowledgement requires status 'ok'";
@@ -532,6 +555,16 @@ struct StructuredMessage {
         StructuredMessage m;
         m.type = std::string(TYPE_REGISTER_ACK);
         m.status = std::string(STATUS_OK);
+        m.username = std::string(username);
+        m.id = std::string(id);
+        return m;
+    }
+
+    static StructuredMessage createAccountAck(std::string_view type, int64_t userId, std::string_view username, std::string_view id = "") {
+        StructuredMessage m;
+        m.type = std::string(type);
+        m.status = std::string(STATUS_OK);
+        m.userId = userId;
         m.username = std::string(username);
         m.id = std::string(id);
         return m;
