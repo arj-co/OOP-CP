@@ -18,7 +18,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew install cmake sqlite
+          brew install argon2 cmake sqlite
 
       - name: Configure CMake
         run: |
