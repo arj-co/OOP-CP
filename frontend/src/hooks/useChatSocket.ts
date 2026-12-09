@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AttachmentMetadata,
   ChatMessage,
   ConnectionStatus,
   HistoryEntry,
@@ -38,10 +39,12 @@ interface ServerFrame {
   // Account registration/login acknowledgement
   username?: string;
   user_id?: number;
+  auth_token?: string;
   // msg_ack, msg_direct_ack, room_msg_ack
   msg_id?: string;
   to?: string;
   room?: string;
+  attachment?: AttachmentMetadata;
   // msg_broadcast, msg_direct, room_msg
   from?: string;
   content?: string;
@@ -112,14 +115,23 @@ export interface ChatSocketAPI {
   disconnect(): void;
 
   // Messaging
-  sendPublic(content: string): void;
-  sendPrivate(to: string, content: string): void;
+  sendPublic(content: string, attachment?: AttachmentMetadata): void;
+  sendPrivate(to: string, content: string, attachment?: AttachmentMetadata): void;
+
+  // Attachments
+  uploadAttachment(
+    file: File,
+    scope: { conversationType: 'public' | 'direct' | 'room'; targetUser?: string; roomName?: string },
+    onProgress?: (pct: number) => void,
+    signal?: AbortSignal
+  ): Promise<AttachmentMetadata>;
+  fetchAttachmentUrl(attachmentId: string, download?: boolean): Promise<string>;
 
   // Rooms
   createRoom(room: string): void;
   joinRoom(room: string): void;
   leaveRoom(room: string): void;
-  sendRoomMessage(room: string, content: string): void;
+  sendRoomMessage(room: string, content: string, attachment?: AttachmentMetadata): void;
   requestRoomList(page?: number, limit?: number): void;
   requestRoomMembers(room: string, page?: number, limit?: number): void;
   clearRoomError(): void;
@@ -182,6 +194,8 @@ export function useChatSocket(): ChatSocketAPI {
 
   const wsRef = useRef<WebSocket | null>(null);
   const usernameRef = useRef<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  const httpBaseUrlRef = useRef<string>('');
   const pendingLoginRef = useRef<{ username: string; password: string; mode: 'login' | 'register' } | null>(null);
 
   // Map from correlation id → local message id (for ACK tracking)
@@ -201,10 +215,9 @@ export function useChatSocket(): ChatSocketAPI {
     rawText: string,
     bytes: number
   ) => {
-    const safeRawText = rawText.replace(
-      /("password"\s*:\s*")((?:\\.|[^"\\])*)(")/gi,
-      '$1[REDACTED]$3'
-    );
+    const safeRawText = rawText
+      .replace(/("password"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3')
+      .replace(/("auth_token"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3');
     let parsed: Record<string, unknown> | undefined;
     let protoVersion: 'v1-structured' | 'v0-legacy' | 'unknown' = 'unknown';
     let type: string | undefined;
@@ -292,10 +305,14 @@ export function useChatSocket(): ChatSocketAPI {
 
   // ── Handle incoming server frame ──────────────────────────────────────
   const handleFrame = useCallback((raw: string) => {
+    const safeRaw = raw.replace(
+      /("auth_token"\s*:\s*")((?:\\.|[^"\\])*)(")/gi,
+      '$1[REDACTED]$3'
+    );
     const bytes = new TextEncoder().encode(raw).length;
     setInboundCount(prev => prev + 1);
     setInboundBytes(prev => prev + bytes);
-    recordFrame('in', raw, bytes);
+    recordFrame('in', safeRaw, bytes);
 
     let frame: ServerFrame;
     try {
@@ -320,13 +337,14 @@ export function useChatSocket(): ChatSocketAPI {
       case 'login_ack': {
         if (frame.status === 'ok' && frame.username) {
           const uname = frame.username;
+          authTokenRef.current = typeof frame.auth_token === 'string' ? frame.auth_token : null;
           setUsername(uname);
           usernameRef.current = uname;
           appendMessage({
             kind: 'system',
             sender: 'system',
             body: `Signed in as ${uname}`,
-            rawPayload: raw,
+            rawPayload: safeRaw,
             rawType: type,
             correlationId: corrId,
             persistence: 'not_applicable',
@@ -348,6 +366,7 @@ export function useChatSocket(): ChatSocketAPI {
           sender: frame.from ?? '?',
           body: frame.content ?? '',
           msgId,
+          attachment: frame.attachment,
           own: false,
           rawType: 'msg_broadcast',
           rawPayload: raw,
@@ -371,6 +390,7 @@ export function useChatSocket(): ChatSocketAPI {
                 ? {
                     ...m,
                     msgId: serverMsgId,
+                    attachment: frame.attachment ?? m.attachment,
                     status: 'accepted',
                     persistence: 'confirmed',
                     pending: false,
@@ -393,6 +413,7 @@ export function useChatSocket(): ChatSocketAPI {
           sender: frame.from ?? '?',
           body: frame.content ?? '',
           msgId,
+          attachment: frame.attachment,
           own: false,
           rawType: 'msg_direct',
           rawPayload: raw,
@@ -416,6 +437,7 @@ export function useChatSocket(): ChatSocketAPI {
                 ? {
                     ...m,
                     msgId: serverMsgId,
+                    attachment: frame.attachment ?? m.attachment,
                     status: 'dispatched',
                     persistence: 'confirmed',
                     pending: false,
@@ -439,6 +461,7 @@ export function useChatSocket(): ChatSocketAPI {
           body: frame.content ?? '',
           room: frame.room,
           msgId,
+          attachment: frame.attachment,
           own: false,
           rawType: 'room_msg',
           rawPayload: raw,
@@ -461,6 +484,7 @@ export function useChatSocket(): ChatSocketAPI {
                 ? {
                     ...m,
                     msgId: serverMsgId,
+                    attachment: frame.attachment ?? m.attachment,
                     status: 'accepted',
                     persistence: 'confirmed',
                     pending: false,
@@ -819,6 +843,17 @@ export function useChatSocket(): ChatSocketAPI {
     seenMsgIds.current.clear();
     pendingAcks.current.clear();
 
+    try {
+      const parsedBridgeUrl = new URL(bridgeUrl);
+      parsedBridgeUrl.protocol = parsedBridgeUrl.protocol === 'wss:' ? 'https:' : 'http:';
+      parsedBridgeUrl.pathname = '';
+      parsedBridgeUrl.search = '';
+      parsedBridgeUrl.hash = '';
+      httpBaseUrlRef.current = parsedBridgeUrl.toString().replace(/\/$/, '');
+    } catch {
+      httpBaseUrlRef.current = '';
+    }
+
     setStatus('connecting');
     const ws = new WebSocket(bridgeUrl);
     wsRef.current = ws;
@@ -853,6 +888,7 @@ export function useChatSocket(): ChatSocketAPI {
       }
       setUsername(null);
       usernameRef.current = null;
+      authTokenRef.current = null;
       pendingLoginRef.current = null;
       appendMessage({
         kind: 'system',
@@ -885,14 +921,16 @@ export function useChatSocket(): ChatSocketAPI {
   }, [sendFrame]);
 
   // ── Send public message ───────────────────────────────────────────────
-  const sendPublic = useCallback((content: string) => {
+  const sendPublic = useCallback((content: string, attachment?: AttachmentMetadata) => {
     const corrId = makeId();
-    const payload = { version: 1, type: 'msg_send', id: corrId, content, to: '', room: '' };
+    const payload: Record<string, unknown> = { version: 1, type: 'msg_send', id: corrId, content, to: '', room: '' };
+    if (attachment) payload.attachment = attachment;
     const rawPayload = JSON.stringify(payload);
     const localId = appendMessage({
       kind: 'public',
       sender: usernameRef.current ?? 'me',
       body: content,
+      attachment,
       own: true,
       pending: true,
       status: 'pending',
@@ -912,14 +950,16 @@ export function useChatSocket(): ChatSocketAPI {
   }, [appendMessage, sendFrame]);
 
   // ── Send private message ──────────────────────────────────────────────
-  const sendPrivate = useCallback((to: string, content: string) => {
+  const sendPrivate = useCallback((to: string, content: string, attachment?: AttachmentMetadata) => {
     const corrId = makeId();
-    const payload = { version: 1, type: 'msg_direct_req', id: corrId, to, content };
+    const payload: Record<string, unknown> = { version: 1, type: 'msg_direct_req', id: corrId, to, content };
+    if (attachment) payload.attachment = attachment;
     const rawPayload = JSON.stringify(payload);
     const localId = appendMessage({
       kind: 'private',
       sender: usernameRef.current ?? 'me',
       body: content,
+      attachment,
       own: true,
       pending: true,
       status: 'pending',
@@ -961,15 +1001,17 @@ export function useChatSocket(): ChatSocketAPI {
     sendFrame({ version: 1, type: 'room_leave_req', id, room });
   }, [sendFrame]);
 
-  const sendRoomMessage = useCallback((room: string, content: string) => {
+  const sendRoomMessage = useCallback((room: string, content: string, attachment?: AttachmentMetadata) => {
     const corrId = makeId();
-    const payload = { version: 1, type: 'room_msg_req', id: corrId, room, content };
+    const payload: Record<string, unknown> = { version: 1, type: 'room_msg_req', id: corrId, room, content };
+    if (attachment) payload.attachment = attachment;
     const rawPayload = JSON.stringify(payload);
     const localId = appendMessage({
       kind: 'room',
       sender: usernameRef.current ?? 'me',
       body: content,
       room,
+      attachment,
       own: true,
       pending: true,
       status: 'pending',
@@ -987,6 +1029,103 @@ export function useChatSocket(): ChatSocketAPI {
       );
     }
   }, [appendMessage, sendFrame]);
+
+  // ── Attachment HTTP Upload & Authenticated Download ─────────────────────
+  const uploadAttachment = useCallback((
+    file: File,
+    scope: { conversationType: 'public' | 'direct' | 'room'; targetUser?: string; roomName?: string },
+    onProgress?: (pct: number) => void,
+    signal?: AbortSignal
+  ): Promise<AttachmentMetadata> => {
+    return new Promise((resolve, reject) => {
+      const token = authTokenRef.current;
+      const baseUrl = httpBaseUrlRef.current;
+      if (!token || !baseUrl) {
+        reject(new Error('You must be signed in before uploading attachments'));
+        return;
+      }
+
+      const form = new FormData();
+      form.append('conversation_type', scope.conversationType);
+      if (scope.targetUser) form.append('target_user', scope.targetUser);
+      if (scope.roomName) form.append('room_name', scope.roomName);
+      form.append('file', file, file.name);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${baseUrl}/api/attachments`, true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+      const onAbort = () => {
+        xhr.abort();
+        reject(new Error('Upload cancelled'));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          reject(new Error('Upload cancelled'));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onProgress) {
+          onProgress(Math.round((evt.loaded / evt.total) * 100));
+        }
+      };
+
+      xhr.onload = () => {
+        signal?.removeEventListener('abort', onAbort);
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(parsed as unknown as AttachmentMetadata);
+          } else {
+            const errMsg = typeof parsed.error === 'string' ? parsed.error : `Upload failed (${xhr.status})`;
+            reject(new Error(errMsg));
+          }
+        } catch {
+          reject(new Error(`Upload failed with status ${xhr.status}`));
+        }
+      };
+
+      xhr.onerror = () => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Network error while uploading attachment'));
+      };
+
+      xhr.onabort = () => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Upload cancelled'));
+      };
+
+      xhr.send(form);
+    });
+  }, []);
+
+  const fetchAttachmentUrl = useCallback(async (attachmentId: string, download = false): Promise<string> => {
+    const token = authTokenRef.current;
+    const baseUrl = httpBaseUrlRef.current;
+    if (!token || !baseUrl) {
+      throw new Error('Authentication required to load attachment');
+    }
+    const url = `${baseUrl}/api/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`;
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      let msg = `Failed to load attachment (${resp.status})`;
+      try {
+        const errJson = (await resp.json()) as { error?: string };
+        if (errJson.error) msg = errJson.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  }, []);
 
   const requestRoomList = useCallback((page = 1, limit = 50) => {
     const id = makeId();
@@ -1099,6 +1238,8 @@ export function useChatSocket(): ChatSocketAPI {
     disconnect,
     sendPublic,
     sendPrivate,
+    uploadAttachment,
+    fetchAttachmentUrl,
     createRoom,
     joinRoom,
     leaveRoom,

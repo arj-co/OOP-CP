@@ -8,6 +8,7 @@ import { useState } from 'react';
 import type { HistoryEntry, ChatMessage } from '../types';
 import { IcHistory, IcRefresh, IcInfo, IcFlightRecorder, IcClose } from './icons';
 import FlightRecorder from './FlightRecorder';
+import AttachmentCard from './AttachmentCard';
 
 interface HistoryViewProps {
   username?: string;
@@ -18,6 +19,7 @@ interface HistoryViewProps {
   historyCount: number;
   historyError?: string | null;
   onClearHistoryError?: () => void;
+  fetchAttachmentUrl?: (attachmentId: string, download?: boolean) => Promise<string>;
   onRequestHistory: (
     conversationType: 'public' | 'direct' | 'room',
     opts?: {
@@ -53,6 +55,7 @@ export default function HistoryView({
   historyCount,
   historyError,
   onClearHistoryError,
+  fetchAttachmentUrl,
   onRequestHistory,
 }: HistoryViewProps) {
   const [convType, setConvType] = useState<'public' | 'direct' | 'room'>('public');
@@ -362,7 +365,13 @@ export default function HistoryView({
                           <IcFlightRecorder size={12} />
                         </button>
                       </div>
-                      <div className="history-row__text">{entry.content}</div>
+                      {entry.attachment && fetchAttachmentUrl && (
+                        <AttachmentCard
+                          attachment={entry.attachment}
+                          fetchAttachmentUrl={fetchAttachmentUrl}
+                        />
+                      )}
+                      {entry.content && <div className="history-row__text">{entry.content}</div>}
                     </div>
                   </div>
                 ))}

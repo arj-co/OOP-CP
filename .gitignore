@@ -79,3 +79,8 @@ node_modules/
 dist/
 third_party/
 
+
+# User-uploaded attachments and temporary upload files
+storage/
+storage/attachments/
+*.part

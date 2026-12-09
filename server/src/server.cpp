@@ -531,11 +531,25 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         break;
                     }
                     else if (msg.type == protocol::TYPE_MSG_SEND) {
-                        if (msg.content.empty()) {
+                        if (msg.content.empty() && !msg.attachment.hasId()) {
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_EMPTY_MESSAGE, "Message content cannot be empty", msg.id);
                             ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
                             continue;
+                        }
+
+                        protocol::AttachmentMetadata verifiedAtt;
+                        if (msg.attachment.hasId()) {
+                            int64_t upId = 0, tgtId = 0;
+                            std::string attErr;
+                            if (!m_messageStore.getAttachment(msg.attachment.attachmentId, verifiedAtt, upId, tgtId, attErr) ||
+                                upId != registeredUserId) {
+                                auto errResp = protocol::StructuredMessage::createError(
+                                    protocol::ERR_INVALID_ATTACHMENT, "Attachment not found or not owned by sender", msg.id);
+                                ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                                continue;
+                            }
+                            verifiedAtt.storagePath.clear();
                         }
 
                         int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
@@ -544,6 +558,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Enforce wire-size constraint before commit
                         auto previewBroadcast = protocol::StructuredMessage::createMsgBroadcast(
                             registeredUsername, msg.content, "msg-preview", nowSec, msg.to, msg.room);
+                        previewBroadcast.attachment = verifiedAtt;
                         if (previewBroadcast.serializeWire().size() > protocol::MAX_MESSAGE_SIZE) {
                             m_logger.warning("Message from " + registeredUsername + " rejected: serialized envelope exceeds MAX_MESSAGE_SIZE");
                             auto errResp = protocol::StructuredMessage::createError(
@@ -557,7 +572,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Persist to SQLite BEFORE sending ACK or broadcasting
                         std::string msgId;
                         std::string storeErr;
-                        if (!m_messageStore.storePublicMessage(registeredUsername, registeredUserId, msg.content, nowSec, msgId, storeErr)) {
+                        if (!m_messageStore.storePublicMessage(registeredUsername, registeredUserId, msg.content, nowSec, msgId, storeErr, verifiedAtt.attachmentId)) {
                             m_logger.error("Failed to persist public message from " + registeredUsername + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist message", msg.id);
@@ -568,16 +583,21 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         // Prepare structured broadcast envelope with durable msgId
                         auto structBroadcast = protocol::StructuredMessage::createMsgBroadcast(
                             registeredUsername, msg.content, msgId, nowSec, msg.to, msg.room);
+                        structBroadcast.attachment = verifiedAtt;
 
                         // Send msg_ack to sender
                         auto ack = protocol::StructuredMessage::createMsgAck(msgId, msg.id);
+                        ack.attachment = verifiedAtt;
                         ClientManager::sendAll(clientSocket, ack.serializeWire(), registeredUsername, &m_logger);
 
                         // Log received normal chat message as a CHAT event
-                        m_logger.chat("[" + registeredUsername + "]: " + msg.content);
+                        std::string logText = verifiedAtt.hasId()
+                            ? ("[Attachment: " + verifiedAtt.filename + "]" + (msg.content.empty() ? "" : " " + msg.content))
+                            : msg.content;
+                        m_logger.chat("[" + registeredUsername + "]: " + logText);
 
                         // Broadcast chat message to all other connected clients
-                        std::string legacyBroadcast = "[" + registeredUsername + "]: " + msg.content;
+                        std::string legacyBroadcast = "[" + registeredUsername + "]: " + logText;
                         m_clientManager.broadcastStructured(structBroadcast, legacyBroadcast, clientSocket);
                     }
                     else if (msg.type == protocol::TYPE_USER_LIST_REQ) {
@@ -670,12 +690,27 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             continue;
                         }
 
+                        protocol::AttachmentMetadata verifiedAtt;
+                        if (msg.attachment.hasId()) {
+                            int64_t upId = 0, tgtId = 0;
+                            std::string attErr;
+                            if (!m_messageStore.getAttachment(msg.attachment.attachmentId, verifiedAtt, upId, tgtId, attErr) ||
+                                upId != registeredUserId) {
+                                auto errResp = protocol::StructuredMessage::createError(
+                                    protocol::ERR_INVALID_ATTACHMENT, "Attachment not found or not owned by sender", msg.id);
+                                ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                                continue;
+                            }
+                            verifiedAtt.storagePath.clear();
+                        }
+
                         int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count();
 
                         // Enforce wire-size constraint before commit
                         auto previewMsg = protocol::StructuredMessage::createMsgDirect(
                             registeredUsername, recipientInfo.username, msg.content, "msg-preview", nowSec);
+                        previewMsg.attachment = verifiedAtt;
                         if (previewMsg.serializeWire().size() > protocol::MAX_MESSAGE_SIZE) {
                             m_logger.warning("Direct message from " + registeredUsername + " to " + recipientInfo.username +
                                              " rejected: exceeds wire limit (" + std::to_string(previewMsg.serializeWire().size()) + " bytes)");
@@ -690,7 +725,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         std::string storeErr;
                         if (!m_messageStore.storeDirectMessage(registeredUsername, registeredUserId,
                                                                recipientInfo.username, recipientInfo.userId,
-                                                               msg.content, nowSec, msgId, storeErr)) {
+                                                               msg.content, nowSec, msgId, storeErr, verifiedAtt.attachmentId)) {
                             m_logger.error("Failed to persist direct message from " + registeredUsername + " to " + recipientInfo.username + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist direct message", msg.id);
@@ -700,6 +735,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         auto directMsg = protocol::StructuredMessage::createMsgDirect(
                             registeredUsername, recipientInfo.username, msg.content, msgId, nowSec);
+                        directMsg.attachment = verifiedAtt;
 
                         // Deliver directly to recipient (outside global manager lock, serialized on recipient sendMutex)
                         bool delivered = false;
@@ -723,6 +759,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         // Send msg_direct_ack to sender
                         auto ack = protocol::StructuredMessage::createMsgDirectAck(msgId, recipientInfo.username, nowSec, msg.id);
+                        ack.attachment = verifiedAtt;
                         ClientManager::sendAll(clientSocket, ack.serializeWire(), registeredUsername, &m_logger);
 
                         m_logger.info("Direct message committed and ACKed from " + registeredUsername + " to " + recipientInfo.username + " (msg_id: " + msgId + ")");
@@ -861,12 +898,27 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             continue;
                         }
 
+                        protocol::AttachmentMetadata verifiedAtt;
+                        if (msg.attachment.hasId()) {
+                            int64_t upId = 0, tgtId = 0;
+                            std::string attErr;
+                            if (!m_messageStore.getAttachment(msg.attachment.attachmentId, verifiedAtt, upId, tgtId, attErr) ||
+                                upId != registeredUserId) {
+                                auto errResp = protocol::StructuredMessage::createError(
+                                    protocol::ERR_INVALID_ATTACHMENT, "Attachment not found or not owned by sender", msg.id);
+                                ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                                continue;
+                            }
+                            verifiedAtt.storagePath.clear();
+                        }
+
                         int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count();
 
                         // Enforce wire-size constraint before commit
                         auto previewMsg = protocol::StructuredMessage::createRoomMsg(
                             registeredUsername, canonRoom, msg.content, "msg-preview", nowSec);
+                        previewMsg.attachment = verifiedAtt;
                         if (previewMsg.serializeWire().size() > protocol::MAX_MESSAGE_SIZE) {
                             m_logger.warning("Room message from " + registeredUsername + " to " + canonRoom + " exceeds wire limit (" +
                                              std::to_string(previewMsg.serializeWire().size()) + " > " + std::to_string(protocol::MAX_MESSAGE_SIZE) + ")");
@@ -880,7 +932,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         std::string msgId;
                         std::string storeErr;
                         if (!m_messageStore.storeRoomMessage(registeredUsername, registeredUserId,
-                                                             canonRoom, roomInstanceId, msg.content, nowSec, msgId, storeErr)) {
+                                                             canonRoom, roomInstanceId, msg.content, nowSec, msgId, storeErr, verifiedAtt.attachmentId)) {
                             m_logger.error("Failed to persist room message from " + registeredUsername + " to " + canonRoom + ": " + storeErr);
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_STORAGE_ERROR, "Failed to persist room message", msg.id);
@@ -890,9 +942,11 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         auto roomMsg = protocol::StructuredMessage::createRoomMsg(
                             registeredUsername, canonRoom, msg.content, msgId, nowSec);
+                        roomMsg.attachment = verifiedAtt;
 
                         // Send room_msg_ack to sender
                         auto ack = protocol::StructuredMessage::createRoomMsgAck(msgId, canonRoom, nowSec, msg.id);
+                        ack.attachment = verifiedAtt;
                         ClientManager::sendAll(clientSocket, ack.serializeWire(), registeredUsername, &m_logger);
 
                         // Broadcast room message to room peers
@@ -1119,6 +1173,77 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             continue;
                         }
 
+                        ClientManager::sendAll(clientSocket, resp.serializeWire(), registeredUsername, &m_logger);
+                    }
+                    else if (msg.type == protocol::TYPE_ATTACHMENT_REGISTER_REQ) {
+                        std::string valErr;
+                        if (!msg.validate(valErr)) {
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_MALFORMED_MESSAGE, valErr, msg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                            continue;
+                        }
+                        std::string storeErr;
+                        if (!m_messageStore.registerAttachment(msg.attachment, registeredUserId, registeredUsername, storeErr)) {
+                            m_logger.error("Failed to register attachment for " + registeredUsername + ": " + storeErr);
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_STORAGE_ERROR, "Failed to register attachment metadata", msg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                            continue;
+                        }
+                        protocol::StructuredMessage resp;
+                        resp.type = std::string(protocol::TYPE_ATTACHMENT_REGISTER_RESP);
+                        resp.status = std::string(protocol::STATUS_OK);
+                        resp.id = msg.id;
+                        resp.attachment = msg.attachment;
+                        resp.attachment.storagePath.clear();
+                        ClientManager::sendAll(clientSocket, resp.serializeWire(), registeredUsername, &m_logger);
+                    }
+                    else if (msg.type == protocol::TYPE_ATTACHMENT_GET_REQ) {
+                        std::string valErr;
+                        if (!msg.validate(valErr)) {
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_MALFORMED_MESSAGE, valErr, msg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                            continue;
+                        }
+                        protocol::AttachmentMetadata att;
+                        int64_t uploaderId = 0;
+                        int64_t targetId = 0;
+                        std::string storeErr;
+                        if (!m_messageStore.getAttachment(msg.attachment.attachmentId, att, uploaderId, targetId, storeErr)) {
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_ATTACHMENT_NOT_FOUND, "Attachment not found", msg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                            continue;
+                        }
+
+                        bool authorized = (uploaderId == registeredUserId);
+                        if (!authorized) {
+                            if (att.convType == protocol::CONV_PUBLIC) {
+                                authorized = true;
+                            } else if (att.convType == protocol::CONV_DIRECT) {
+                                authorized = (targetId > 0 && targetId == registeredUserId) ||
+                                             (!att.targetUser.empty() && protocol::equalsIgnoreCase(att.targetUser, registeredUsername));
+                            } else if (att.convType == protocol::CONV_ROOM && !att.roomName.empty()) {
+                                int64_t roomInstId = 0;
+                                std::string canonRoom, errCode, errMsg;
+                                authorized = m_roomManager.getRoomInstanceId(att.roomName, clientSocket, roomInstId, canonRoom, errCode, errMsg);
+                            }
+                        }
+
+                        if (!authorized) {
+                            auto errResp = protocol::StructuredMessage::createError(
+                                protocol::ERR_UNAUTHORIZED, "You are not authorized to access this attachment", msg.id);
+                            ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
+                            continue;
+                        }
+
+                        protocol::StructuredMessage resp;
+                        resp.type = std::string(protocol::TYPE_ATTACHMENT_GET_RESP);
+                        resp.status = std::string(protocol::STATUS_OK);
+                        resp.id = msg.id;
+                        resp.attachment = att;
                         ClientManager::sendAll(clientSocket, resp.serializeWire(), registeredUsername, &m_logger);
                     }
                     else {

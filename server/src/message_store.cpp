@@ -284,7 +284,26 @@ bool MessageStore::executeSchema(std::string& outErr) {
         ");\n"
         "CREATE INDEX IF NOT EXISTS idx_messages_public ON messages(conv_type, id ASC);\n"
         "CREATE INDEX IF NOT EXISTS idx_messages_direct ON messages(conv_type, direct_pair, id ASC);\n"
-        "CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(conv_type, room_instance_id, id ASC);\n";
+        "CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(conv_type, room_instance_id, id ASC);\n"
+        "CREATE TABLE IF NOT EXISTS attachments (\n"
+        "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+        "    attachment_id TEXT UNIQUE NOT NULL,\n"
+        "    uploader_user_id INTEGER NOT NULL REFERENCES users(id),\n"
+        "    uploader_username TEXT NOT NULL,\n"
+        "    original_filename TEXT NOT NULL,\n"
+        "    mime_type TEXT NOT NULL,\n"
+        "    category TEXT NOT NULL,\n"
+        "    file_size INTEGER NOT NULL,\n"
+        "    storage_path TEXT NOT NULL,\n"
+        "    sha256 TEXT NOT NULL,\n"
+        "    created_at INTEGER NOT NULL,\n"
+        "    conv_type TEXT NOT NULL,\n"
+        "    target_username TEXT,\n"
+        "    target_user_id INTEGER REFERENCES users(id),\n"
+        "    room_name TEXT,\n"
+        "    msg_id TEXT\n"
+        ");\n"
+        "CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(msg_id);\n";
 
     char* errMsg = nullptr;
     int rc = sqlite3_exec(m_db, ddl, nullptr, nullptr, &errMsg);
@@ -294,7 +313,8 @@ bool MessageStore::executeSchema(std::string& outErr) {
         return false;
     }
     if (!addColumnIfMissing("messages", "sender_user_id", "INTEGER REFERENCES users(id)", outErr) ||
-        !addColumnIfMissing("messages", "recipient_user_id", "INTEGER REFERENCES users(id)", outErr)) {
+        !addColumnIfMissing("messages", "recipient_user_id", "INTEGER REFERENCES users(id)", outErr) ||
+        !addColumnIfMissing("messages", "attachment_id", "TEXT", outErr)) {
         return false;
     }
     const char* userIndexSql = "CREATE INDEX IF NOT EXISTS idx_messages_direct_users ON messages(conv_type, sender_user_id, recipient_user_id, id ASC);";
@@ -335,8 +355,8 @@ bool MessageStore::addColumnIfMissing(const char* table, const char* column, con
 
 bool MessageStore::prepareStatements(std::string& outErr) {
     const char* sqlInsert =
-        "INSERT INTO messages (id, msg_id, conv_type, sender, sender_user_id, recipient, recipient_user_id, direct_pair, room_name, room_instance_id, content, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        "INSERT INTO messages (id, msg_id, conv_type, sender, sender_user_id, recipient, recipient_user_id, direct_pair, room_name, room_instance_id, content, created_at, attachment_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
 
     int rc = sqlite3_prepare_v2(m_db, sqlInsert, -1, &m_stmtInsert, nullptr);
     if (rc != SQLITE_OK) {
@@ -408,12 +428,152 @@ bool MessageStore::init(std::string& outErr) {
     return true;
 }
 
+namespace {
+void linkAttachmentToMessage(sqlite3* db, const std::string& attachmentId, const std::string& msgId) {
+    if (attachmentId.empty()) return;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE attachments SET msg_id = ? WHERE attachment_id = ?;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, msgId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+void readAttachmentColumns(sqlite3_stmt* stmt, int baseCol, protocol::AttachmentMetadata& outAtt) {
+    const unsigned char* attId = sqlite3_column_text(stmt, baseCol);
+    if (!attId) return;
+    outAtt.attachmentId = reinterpret_cast<const char*>(attId);
+    const unsigned char* fname = sqlite3_column_text(stmt, baseCol + 1);
+    if (fname) outAtt.filename = reinterpret_cast<const char*>(fname);
+    const unsigned char* mime = sqlite3_column_text(stmt, baseCol + 2);
+    if (mime) outAtt.mimeType = reinterpret_cast<const char*>(mime);
+    const unsigned char* cat = sqlite3_column_text(stmt, baseCol + 3);
+    if (cat) outAtt.category = reinterpret_cast<const char*>(cat);
+    outAtt.sizeBytes = sqlite3_column_int64(stmt, baseCol + 4);
+    const unsigned char* sha = sqlite3_column_text(stmt, baseCol + 5);
+    if (sha) outAtt.sha256 = reinterpret_cast<const char*>(sha);
+    outAtt.createdAt = sqlite3_column_int64(stmt, baseCol + 6);
+    const unsigned char* up = sqlite3_column_text(stmt, baseCol + 7);
+    if (up) outAtt.uploader = reinterpret_cast<const char*>(up);
+}
+} // namespace
+
+bool MessageStore::registerAttachment(const protocol::AttachmentMetadata& att,
+                                      int64_t uploaderUserId,
+                                      const std::string& uploaderUsername,
+                                      std::string& outErr) {
+    int64_t targetUserId = 0;
+    std::string canonTarget = att.targetUser;
+    if (att.convType == "direct" && !att.targetUser.empty()) {
+        std::string findErr;
+        findAccount(att.targetUser, targetUserId, canonTarget, findErr);
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) {
+        outErr = "Database not initialized";
+        return false;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "INSERT INTO attachments (attachment_id, uploader_user_id, uploader_username, original_filename, mime_type, category, file_size, storage_path, sha256, created_at, conv_type, target_username, target_user_id, room_name) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        outErr = sqlite3_errmsg(m_db);
+        return false;
+    }
+
+    sqlite3_bind_text(stmt, 1, att.attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, uploaderUserId);
+    sqlite3_bind_text(stmt, 3, uploaderUsername.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, att.filename.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, att.mimeType.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, att.category.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, att.sizeBytes);
+    sqlite3_bind_text(stmt, 8, att.storagePath.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, att.sha256.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 10, att.createdAt);
+    sqlite3_bind_text(stmt, 11, att.convType.empty() ? "public" : att.convType.c_str(), -1, SQLITE_TRANSIENT);
+    if (!canonTarget.empty()) sqlite3_bind_text(stmt, 12, canonTarget.c_str(), -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 12);
+    if (targetUserId > 0) sqlite3_bind_int64(stmt, 13, targetUserId);
+    else sqlite3_bind_null(stmt, 13);
+    if (!att.roomName.empty()) sqlite3_bind_text(stmt, 14, att.roomName.c_str(), -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmt, 14);
+
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        outErr = sqlite3_errmsg(m_db);
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    sqlite3_finalize(stmt);
+    return true;
+}
+
+bool MessageStore::getAttachment(const std::string& attachmentId,
+                                 protocol::AttachmentMetadata& outAtt,
+                                 int64_t& outUploaderUserId,
+                                 int64_t& outTargetUserId,
+                                 std::string& outErr) const {
+    outAtt = protocol::AttachmentMetadata{};
+    outUploaderUserId = 0;
+    outTargetUserId = 0;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) {
+        outErr = "Database not initialized";
+        return false;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT attachment_id, uploader_user_id, uploader_username, original_filename, mime_type, category, file_size, storage_path, sha256, created_at, conv_type, target_username, target_user_id, room_name, msg_id "
+        "FROM attachments WHERE attachment_id = ? LIMIT 1;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        outErr = sqlite3_errmsg(m_db);
+        return false;
+    }
+
+    sqlite3_bind_text(stmt, 1, attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        auto colStr = [&](int idx) -> std::string {
+            const unsigned char* p = sqlite3_column_text(stmt, idx);
+            return p ? reinterpret_cast<const char*>(p) : "";
+        };
+        outAtt.attachmentId = colStr(0);
+        outUploaderUserId = sqlite3_column_int64(stmt, 1);
+        outAtt.uploader = colStr(2);
+        outAtt.filename = colStr(3);
+        outAtt.mimeType = colStr(4);
+        outAtt.category = colStr(5);
+        outAtt.sizeBytes = sqlite3_column_int64(stmt, 6);
+        outAtt.storagePath = colStr(7);
+        outAtt.sha256 = colStr(8);
+        outAtt.createdAt = sqlite3_column_int64(stmt, 9);
+        outAtt.convType = colStr(10);
+        outAtt.targetUser = colStr(11);
+        outTargetUserId = sqlite3_column_int64(stmt, 12);
+        outAtt.roomName = colStr(13);
+        outAtt.msgId = colStr(14);
+        sqlite3_finalize(stmt);
+        return true;
+    }
+    sqlite3_finalize(stmt);
+    return false;
+}
+
 bool MessageStore::storePublicMessage(const std::string& sender,
                                      int64_t senderUserId,
                                      const std::string& content,
                                      int64_t timestamp,
                                      std::string& outMsgId,
-                                     std::string& outErr) {
+                                     std::string& outErr,
+                                     const std::string& attachmentId) {
     if (m_simulateFailure.load() || std::getenv("CHAT_SIMULATE_STORAGE_FAILURE") != nullptr) {
         outErr = "Simulated storage failure";
         return false;
@@ -444,6 +604,8 @@ bool MessageStore::storePublicMessage(const std::string& sender,
     sqlite3_bind_int64(m_stmtInsert, 10, 0); // room_instance_id
     sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
+    if (!attachmentId.empty()) sqlite3_bind_text(m_stmtInsert, 13, attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(m_stmtInsert, 13);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -455,6 +617,7 @@ bool MessageStore::storePublicMessage(const std::string& sender,
 
     sqlite3_reset(m_stmtInsert);
     sqlite3_clear_bindings(m_stmtInsert);
+    linkAttachmentToMessage(m_db, attachmentId, msgId);
 
     outMsgId = msgId;
     return true;
@@ -467,7 +630,8 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
                                      const std::string& content,
                                      int64_t timestamp,
                                      std::string& outMsgId,
-                                     std::string& outErr) {
+                                     std::string& outErr,
+                                     const std::string& attachmentId) {
     if (m_simulateFailure.load() || std::getenv("CHAT_SIMULATE_STORAGE_FAILURE") != nullptr) {
         outErr = "Simulated storage failure";
         return false;
@@ -501,6 +665,8 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
     sqlite3_bind_int64(m_stmtInsert, 10, 0); // room_instance_id
     sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
+    if (!attachmentId.empty()) sqlite3_bind_text(m_stmtInsert, 13, attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(m_stmtInsert, 13);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -512,6 +678,7 @@ bool MessageStore::storeDirectMessage(const std::string& sender,
 
     sqlite3_reset(m_stmtInsert);
     sqlite3_clear_bindings(m_stmtInsert);
+    linkAttachmentToMessage(m_db, attachmentId, msgId);
 
     outMsgId = msgId;
     return true;
@@ -524,7 +691,8 @@ bool MessageStore::storeRoomMessage(const std::string& sender,
                                    const std::string& content,
                                    int64_t timestamp,
                                    std::string& outMsgId,
-                                   std::string& outErr) {
+                                   std::string& outErr,
+                                   const std::string& attachmentId) {
     if (m_simulateFailure.load() || std::getenv("CHAT_SIMULATE_STORAGE_FAILURE") != nullptr) {
         outErr = "Simulated storage failure";
         return false;
@@ -554,6 +722,8 @@ bool MessageStore::storeRoomMessage(const std::string& sender,
     sqlite3_bind_int64(m_stmtInsert, 10, roomInstanceId);
     sqlite3_bind_text(m_stmtInsert, 11, content.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(m_stmtInsert, 12, timestamp);
+    if (!attachmentId.empty()) sqlite3_bind_text(m_stmtInsert, 13, attachmentId.c_str(), -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(m_stmtInsert, 13);
 
     int rc = sqlite3_step(m_stmtInsert);
     if (rc != SQLITE_DONE) {
@@ -565,6 +735,7 @@ bool MessageStore::storeRoomMessage(const std::string& sender,
 
     sqlite3_reset(m_stmtInsert);
     sqlite3_clear_bindings(m_stmtInsert);
+    linkAttachmentToMessage(m_db, attachmentId, msgId);
 
     outMsgId = msgId;
     return true;
@@ -590,16 +761,19 @@ bool MessageStore::getPublicHistory(int limit,
     int64_t aId = parseCursorId(afterId);
 
     std::ostringstream sql;
-    sql << "SELECT msg_id, conv_type, sender, content, created_at, id FROM messages WHERE conv_type = 'public' ";
+    sql << "SELECT m.msg_id, m.conv_type, m.sender, m.content, m.created_at, m.id, "
+        << "a.attachment_id, a.original_filename, a.mime_type, a.category, a.file_size, a.sha256, a.created_at, a.uploader_username "
+        << "FROM messages m LEFT JOIN attachments a ON m.attachment_id = a.attachment_id "
+        << "WHERE m.conv_type = 'public' ";
     bool isDesc = true;
     if (bId > 0) {
-        sql << "AND id < ? ORDER BY id DESC LIMIT ?;";
+        sql << "AND m.id < ? ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     } else if (aId > 0) {
-        sql << "AND id > ? ORDER BY id ASC LIMIT ?;";
+        sql << "AND m.id > ? ORDER BY m.id ASC LIMIT ?;";
         isDesc = false;
     } else {
-        sql << "ORDER BY id DESC LIMIT ?;";
+        sql << "ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     }
 
@@ -628,6 +802,7 @@ bool MessageStore::getPublicHistory(int limit,
         item.from = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
         item.content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
         item.timestamp = sqlite3_column_int64(stmt, 4);
+        readAttachmentColumns(stmt, 6, item.attachment);
 
         outItems.push_back(std::move(item));
     }
@@ -667,16 +842,19 @@ bool MessageStore::getDirectHistory(int64_t user1Id,
     int64_t aId = parseCursorId(afterId);
 
     std::ostringstream sql;
-    sql << "SELECT msg_id, conv_type, sender, recipient, content, created_at, id FROM messages WHERE conv_type = 'direct' AND ((sender_user_id = ? AND recipient_user_id = ?) OR (sender_user_id = ? AND recipient_user_id = ?)) ";
+    sql << "SELECT m.msg_id, m.conv_type, m.sender, m.recipient, m.content, m.created_at, m.id, "
+        << "a.attachment_id, a.original_filename, a.mime_type, a.category, a.file_size, a.sha256, a.created_at, a.uploader_username "
+        << "FROM messages m LEFT JOIN attachments a ON m.attachment_id = a.attachment_id "
+        << "WHERE m.conv_type = 'direct' AND ((m.sender_user_id = ? AND m.recipient_user_id = ?) OR (m.sender_user_id = ? AND m.recipient_user_id = ?)) ";
     bool isDesc = true;
     if (bId > 0) {
-        sql << "AND id < ? ORDER BY id DESC LIMIT ?;";
+        sql << "AND m.id < ? ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     } else if (aId > 0) {
-        sql << "AND id > ? ORDER BY id ASC LIMIT ?;";
+        sql << "AND m.id > ? ORDER BY m.id ASC LIMIT ?;";
         isDesc = false;
     } else {
-        sql << "ORDER BY id DESC LIMIT ?;";
+        sql << "ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     }
 
@@ -711,6 +889,7 @@ bool MessageStore::getDirectHistory(int64_t user1Id,
         if (recText) item.to = reinterpret_cast<const char*>(recText);
         item.content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
         item.timestamp = sqlite3_column_int64(stmt, 5);
+        readAttachmentColumns(stmt, 7, item.attachment);
 
         outItems.push_back(std::move(item));
     }
@@ -749,16 +928,19 @@ bool MessageStore::getRoomHistory(int64_t roomInstanceId,
     int64_t aId = parseCursorId(afterId);
 
     std::ostringstream sql;
-    sql << "SELECT msg_id, conv_type, sender, room_name, content, created_at, id FROM messages WHERE conv_type = 'room' AND room_instance_id = ? ";
+    sql << "SELECT m.msg_id, m.conv_type, m.sender, m.room_name, m.content, m.created_at, m.id, "
+        << "a.attachment_id, a.original_filename, a.mime_type, a.category, a.file_size, a.sha256, a.created_at, a.uploader_username "
+        << "FROM messages m LEFT JOIN attachments a ON m.attachment_id = a.attachment_id "
+        << "WHERE m.conv_type = 'room' AND m.room_instance_id = ? ";
     bool isDesc = true;
     if (bId > 0) {
-        sql << "AND id < ? ORDER BY id DESC LIMIT ?;";
+        sql << "AND m.id < ? ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     } else if (aId > 0) {
-        sql << "AND id > ? ORDER BY id ASC LIMIT ?;";
+        sql << "AND m.id > ? ORDER BY m.id ASC LIMIT ?;";
         isDesc = false;
     } else {
-        sql << "ORDER BY id DESC LIMIT ?;";
+        sql << "ORDER BY m.id DESC LIMIT ?;";
         isDesc = true;
     }
 
@@ -790,6 +972,7 @@ bool MessageStore::getRoomHistory(int64_t roomInstanceId,
         if (rName) item.room = reinterpret_cast<const char*>(rName);
         item.content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
         item.timestamp = sqlite3_column_int64(stmt, 5);
+        readAttachmentColumns(stmt, 7, item.attachment);
 
         outItems.push_back(std::move(item));
     }

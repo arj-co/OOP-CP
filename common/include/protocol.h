@@ -75,6 +75,10 @@ inline constexpr std::string_view TYPE_ROOM_USER_JOINED = "room_user_joined";
 inline constexpr std::string_view TYPE_ROOM_USER_LEFT   = "room_user_left";
 inline constexpr std::string_view TYPE_HISTORY_REQ      = "history_req";
 inline constexpr std::string_view TYPE_HISTORY_RESP     = "history_resp";
+inline constexpr std::string_view TYPE_ATTACHMENT_REGISTER_REQ  = "attachment_register_req";
+inline constexpr std::string_view TYPE_ATTACHMENT_REGISTER_RESP = "attachment_register_resp";
+inline constexpr std::string_view TYPE_ATTACHMENT_GET_REQ       = "attachment_get_req";
+inline constexpr std::string_view TYPE_ATTACHMENT_GET_RESP      = "attachment_get_resp";
 inline constexpr std::string_view TYPE_SYSTEM_EVENT    = "system_event";
 inline constexpr std::string_view TYPE_DISCONNECT_REQ  = "disconnect_req";
 inline constexpr std::string_view TYPE_ERROR           = "error";
@@ -129,6 +133,8 @@ inline constexpr std::string_view ERR_ALREADY_IN_ROOM     = "ERR_ALREADY_IN_ROOM
 inline constexpr std::string_view ERR_STORAGE_ERROR       = "ERR_STORAGE_ERROR";
 inline constexpr std::string_view ERR_UNAUTHORIZED        = "ERR_UNAUTHORIZED";
 inline constexpr std::string_view ERR_INVALID_CONVERSATION= "ERR_INVALID_CONVERSATION";
+inline constexpr std::string_view ERR_ATTACHMENT_NOT_FOUND= "ERR_ATTACHMENT_NOT_FOUND";
+inline constexpr std::string_view ERR_INVALID_ATTACHMENT  = "ERR_INVALID_ATTACHMENT";
 
 // Case-insensitive string comparison helper
 inline bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {

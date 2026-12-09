@@ -22,6 +22,24 @@ export type PersistenceStatus = 'confirmed' | 'pending' | 'failed' | 'not_applic
 /* ── Message kinds ───────────────────────────────────────────────── */
 export type MessageKind = 'public' | 'private' | 'room' | 'system' | 'error';
 
+/* ── Attachment metadata (never includes internal server paths) ── */
+export type AttachmentCategory = 'images' | 'videos' | 'audio' | 'documents' | 'other';
+
+export interface AttachmentMetadata {
+  attachment_id: string;
+  filename: string;
+  mime_type: string;
+  category: AttachmentCategory;
+  size_bytes: number;
+  sha256: string;
+  created_at: number;
+  uploader?: string;
+  conversation_type?: 'public' | 'direct' | 'room';
+  target_user?: string;
+  room_name?: string;
+  msg_id?: string;
+}
+
 /* ── Chat message (rendered UI) ──────────────────────────────────── */
 export interface ChatMessage {
   id: string;                 // Local ephemeral UI ID
@@ -39,6 +57,7 @@ export interface ChatMessage {
   persistence?: PersistenceStatus;
   target?: string;            // for private: recipient username
   room?: string;              // for room messages
+  attachment?: AttachmentMetadata;
   rawPayload?: string;        // Exact JSON frame for Flight Recorder / Lens
 }
 
@@ -52,6 +71,7 @@ export interface HistoryEntry {
   content: string;
   timestamp: number;          // Unix seconds
   room?: string;
+  attachment?: AttachmentMetadata;
 }
 
 /* ── Protocol lens frame ─────────────────────────────────────────── */

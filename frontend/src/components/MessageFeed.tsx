@@ -11,11 +11,13 @@
 import { Fragment, useEffect, useRef } from 'react';
 import type { ChatMessage, MessageStatus } from '../types';
 import { IcFlightRecorder } from './icons';
+import AttachmentCard from './AttachmentCard';
 
 interface MessageFeedProps {
   messages: ChatMessage[];
   currentUser: string;
   onSelectMessage?: (msg: ChatMessage) => void;
+  fetchAttachmentUrl?: (attachmentId: string, download?: boolean) => Promise<string>;
 }
 
 const initials = (name: string) => name.slice(0, 2).toUpperCase();
@@ -69,7 +71,7 @@ function StatusBadge({ status, kind: _kind }: { status?: MessageStatus; kind: st
   return null;
 }
 
-export default function MessageFeed({ messages, currentUser: _currentUser, onSelectMessage }: MessageFeedProps) {
+export default function MessageFeed({ messages, currentUser: _currentUser, onSelectMessage, fetchAttachmentUrl }: MessageFeedProps) {
   const feedRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
@@ -166,7 +168,13 @@ export default function MessageFeed({ messages, currentUser: _currentUser, onSel
                   {/* Bubble & Actions */}
                   <div className="message-bubble-wrap">
                     <div className={`message-bubble${isPrivate && !isOwn ? ' private' : ''}`}>
-                      {msg.body}
+                      {msg.attachment && fetchAttachmentUrl && (
+                        <AttachmentCard
+                          attachment={msg.attachment}
+                          fetchAttachmentUrl={fetchAttachmentUrl}
+                        />
+                      )}
+                      {msg.body && <div className={msg.attachment ? 'message-caption' : undefined}>{msg.body}</div>}
                     </div>
                     {onSelectMessage && (
                       <button

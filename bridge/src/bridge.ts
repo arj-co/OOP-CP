@@ -5,11 +5,21 @@
  */
 
 import https from 'https';
-import type { IncomingMessage } from 'http';
+import type { IncomingMessage, ServerResponse } from 'http';
 import fs from 'fs';
 import net from 'net';
+import path from 'path';
 import { WebSocket, WebSocketServer, RawData } from 'ws';
 import { BridgeConfig } from './config.js';
+import { AuthSessionStore, type AuthenticatedIdentity } from './auth.js';
+import {
+  AttachmentService,
+  type AttachmentAuthorizer,
+  type AttachmentCategory,
+  type AttachmentRecord,
+  type ConversationScope,
+  type DownloadAuthResult,
+} from './attachments.js';
 
 interface ClientSession {
   id: string;
@@ -30,9 +40,40 @@ export class ChatWebSocketBridge {
   private sessionCounter: number = 0;
   private pingIntervalTimer: NodeJS.Timeout | null = null;
   private isShuttingDown: boolean = false;
+  private authStore: AuthSessionStore;
+  private attachmentService: AttachmentService;
+  private rpcCounter: number = 0;
+  private pendingBridgeRpcs: Map<
+    string,
+    { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  > = new Map();
 
   constructor(config: BridgeConfig) {
     this.config = config;
+    this.authStore = new AuthSessionStore();
+    const authorizer: AttachmentAuthorizer = {
+      registerAttachment: (record, identity) => this.rpcRegisterAttachment(record, identity),
+      authorizeAndGetAttachment: (attachmentId, identity) => this.rpcGetAttachment(attachmentId, identity),
+    };
+    const resolvedStorageDir =
+      config.storageDir || path.resolve(process.cwd(), '..', 'storage', 'attachments');
+    const resolvedMaxBytes =
+      typeof config.maxAttachmentBytes === 'number' && config.maxAttachmentBytes > 0
+        ? config.maxAttachmentBytes
+        : 25 * 1024 * 1024;
+    this.attachmentService = new AttachmentService(
+      resolvedStorageDir,
+      resolvedMaxBytes,
+      authorizer
+    );
+  }
+
+  public getAttachmentService(): AttachmentService {
+    return this.attachmentService;
+  }
+
+  public getAuthStore(): AuthSessionStore {
+    return this.authStore;
   }
 
   /**
@@ -53,22 +94,7 @@ export class ChatWebSocketBridge {
         key: fs.readFileSync(this.config.tlsKeyPath),
         minVersion: 'TLSv1.2',
       }, (req, res) => {
-        // Simple health and readiness endpoint
-        if (req.url === '/health' || req.url === '/') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              status: 'ok',
-              activeSessions: this.sessions.size,
-              tcpTarget: `${this.config.tcpHost}:${this.config.tcpPort}`,
-              timestamp: new Date().toISOString(),
-            })
-          );
-          return;
-        }
-
-        res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('Not Found');
+        void this.handleHttpRequest(req, res);
       });
 
       this.wss = new WebSocketServer({
@@ -208,9 +234,40 @@ export class ChatWebSocketBridge {
           continue;
         }
 
-        // Forward to the browser WebSocket client
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(line);
+        // Forward to the browser WebSocket client (unless this is an internal bridge RPC response)
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (typeof parsed.id === 'string' && parsed.id.startsWith('__bridge_rpc_')) {
+            const pending = this.pendingBridgeRpcs.get(parsed.id);
+            if (pending) {
+              this.pendingBridgeRpcs.delete(parsed.id);
+              clearTimeout(pending.timer);
+              pending.resolve(parsed);
+            }
+            continue;
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            let outbound = line;
+            if (
+              parsed.version === 1 &&
+              (parsed.type === 'login_ack' || parsed.type === 'account_register_ack') &&
+              parsed.status === 'ok' &&
+              typeof parsed.user_id === 'number' &&
+              parsed.user_id > 0 &&
+              typeof parsed.username === 'string' &&
+              parsed.username.length > 0
+            ) {
+              const token = this.authStore.issueToken(parsed.user_id, parsed.username, session.id);
+              parsed.auth_token = token;
+              outbound = JSON.stringify(parsed);
+            }
+            ws.send(outbound);
+          }
+        } catch {
+          // Non-JSON or legacy v0 frame; forward as-is
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(line);
+          }
         }
       }
     });
@@ -325,6 +382,7 @@ export class ChatWebSocketBridge {
    */
   private destroySession(session: ClientSession, reason: string): void {
     this.sessions.delete(session.id);
+    this.authStore.revokeByWsSession(session.id);
 
     try {
       if (!session.tcpSocket.destroyed) {
@@ -344,6 +402,162 @@ export class ChatWebSocketBridge {
     } catch {
       // Ignore already closed WS
     }
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, X-Attachment-Id');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const parsedUrl = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname;
+
+    if (req.method === 'GET' && (pathname === '/health' || pathname === '/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'ok',
+          activeSessions: this.sessions.size,
+          tcpTarget: `${this.config.tcpHost}:${this.config.tcpPort}`,
+          maxAttachmentBytes:
+            typeof this.config.maxAttachmentBytes === 'number' && this.config.maxAttachmentBytes > 0
+              ? this.config.maxAttachmentBytes
+              : 25 * 1024 * 1024,
+          timestamp: new Date().toISOString(),
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/attachments') {
+      const identity = this.authStore.verifyBearerHeader(req.headers.authorization);
+      if (!identity) {
+        req.resume();
+        res.writeHead(401, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'Authentication required', code: 'ERR_UNAUTHORIZED' }));
+        return;
+      }
+      await this.attachmentService.handleUpload(req, res, identity);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/api/attachments/')) {
+      const identity = this.authStore.verifyBearerHeader(req.headers.authorization);
+      if (!identity) {
+        res.writeHead(401, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ error: 'Authentication required', code: 'ERR_UNAUTHORIZED' }));
+        return;
+      }
+      const attachmentId = decodeURIComponent(pathname.slice('/api/attachments/'.length));
+      const forceDownload = parsedUrl.searchParams.get('download') === '1';
+      await this.attachmentService.handleDownload(req, res, identity, attachmentId, forceDownload);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not Found');
+  }
+
+  private sendBridgeRpc(wsSessionId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const session = this.sessions.get(wsSessionId);
+    if (!session || !session.tcpConnected || session.tcpSocket.destroyed) {
+      return Promise.reject(new Error('Authenticated TCP session is not connected'));
+    }
+
+    const rpcId = `__bridge_rpc_${++this.rpcCounter}`;
+    const frame = JSON.stringify({ ...payload, version: 1, id: rpcId }) + '\n';
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingBridgeRpcs.delete(rpcId);
+        reject(new Error('Bridge-to-server attachment RPC timed out'));
+      }, 5000);
+
+      this.pendingBridgeRpcs.set(rpcId, { resolve, reject, timer });
+      session.tcpSocket.write(frame);
+    });
+  }
+
+  private async rpcRegisterAttachment(record: AttachmentRecord, identity: AuthenticatedIdentity): Promise<void> {
+    const resp = await this.sendBridgeRpc(identity.wsSessionId, {
+      type: 'attachment_register_req',
+      attachment: {
+        attachment_id: record.attachmentId,
+        filename: record.originalFilename,
+        mime_type: record.mimeType,
+        category: record.category,
+        size_bytes: record.sizeBytes,
+        storage_path: record.storageRelPath,
+        sha256: record.sha256,
+        created_at: record.createdAt,
+        conversation_type: record.conversationType,
+        ...(record.targetUser ? { target_user: record.targetUser } : {}),
+        ...(record.roomName ? { room_name: record.roomName } : {}),
+      },
+    });
+    if (resp.status !== 'ok') {
+      throw new Error(typeof resp.detail === 'string' ? resp.detail : 'Failed to register attachment in SQLite');
+    }
+  }
+
+  private async rpcGetAttachment(
+    attachmentId: string,
+    identity: AuthenticatedIdentity
+  ): Promise<DownloadAuthResult> {
+    const resp = await this.sendBridgeRpc(identity.wsSessionId, {
+      type: 'attachment_get_req',
+      attachment: {
+        attachment_id: attachmentId,
+      },
+    });
+
+    if (resp.type === 'error') {
+      if (resp.code === 'ERR_UNAUTHORIZED') {
+        return { status: 'forbidden' };
+      }
+      return { status: 'not_found' };
+    }
+
+    const att = resp.attachment as Record<string, unknown> | undefined;
+    if (!att || typeof att.attachment_id !== 'string' || typeof att.storage_path !== 'string') {
+      return { status: 'not_found' };
+    }
+
+    const record: AttachmentRecord = {
+      attachmentId: att.attachment_id,
+      uploaderUserId: 0,
+      uploaderUsername: typeof att.uploader === 'string' ? att.uploader : '',
+      originalFilename: typeof att.filename === 'string' ? att.filename : 'attachment',
+      mimeType: typeof att.mime_type === 'string' ? att.mime_type : 'application/octet-stream',
+      category: (typeof att.category === 'string' ? att.category : 'other') as AttachmentCategory,
+      sizeBytes: typeof att.size_bytes === 'number' ? att.size_bytes : 0,
+      storageRelPath: att.storage_path,
+      sha256: typeof att.sha256 === 'string' ? att.sha256 : '',
+      createdAt: typeof att.created_at === 'number' ? att.created_at : 0,
+      conversationType: (typeof att.conversation_type === 'string' ? att.conversation_type : 'public') as ConversationScope,
+      targetUser: typeof att.target_user === 'string' ? att.target_user : undefined,
+      roomName: typeof att.room_name === 'string' ? att.room_name : undefined,
+      msgId: typeof att.msg_id === 'string' ? att.msg_id : undefined,
+    };
+
+    return { status: 'ok', record };
   }
 
   /**

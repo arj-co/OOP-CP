@@ -57,13 +57,26 @@ public:
                                std::string& outErr);
     bool findAccount(const std::string& username, int64_t& outUserId, std::string& outUsername, std::string& outErr) const;
 
+    // Attachment metadata operations
+    bool registerAttachment(const protocol::AttachmentMetadata& att,
+                            int64_t uploaderUserId,
+                            const std::string& uploaderUsername,
+                            std::string& outErr);
+
+    bool getAttachment(const std::string& attachmentId,
+                       protocol::AttachmentMetadata& outAtt,
+                       int64_t& outUploaderUserId,
+                       int64_t& outTargetUserId,
+                       std::string& outErr) const;
+
     // Message storage operations (returns true on success, false on failure)
     bool storePublicMessage(const std::string& sender,
                             int64_t senderUserId,
                             const std::string& content,
                             int64_t timestamp,
                             std::string& outMsgId,
-                            std::string& outErr);
+                            std::string& outErr,
+                            const std::string& attachmentId = "");
 
     bool storeDirectMessage(const std::string& sender,
                             int64_t senderUserId,
@@ -72,7 +85,8 @@ public:
                             const std::string& content,
                             int64_t timestamp,
                             std::string& outMsgId,
-                            std::string& outErr);
+                            std::string& outErr,
+                            const std::string& attachmentId = "");
 
     bool storeRoomMessage(const std::string& sender,
                           int64_t senderUserId,
@@ -81,7 +95,8 @@ public:
                           const std::string& content,
                           int64_t timestamp,
                           std::string& outMsgId,
-                          std::string& outErr);
+                          std::string& outErr,
+                          const std::string& attachmentId = "");
 
     // History retrieval operations with deterministic cursor pagination and chronological ordering
     bool getPublicHistory(int limit,

@@ -17,6 +17,63 @@
 
 namespace protocol {
 
+struct AttachmentMetadata {
+    std::string attachmentId;
+    std::string filename;
+    std::string mimeType;
+    std::string category;
+    int64_t sizeBytes{0};
+    std::string sha256;
+    int64_t createdAt{0};
+    std::string uploader;
+    std::string convType;
+    std::string targetUser;
+    std::string roomName;
+    std::string storagePath; // Internal only; never exposed to browser clients
+    std::string msgId;
+
+    bool hasId() const noexcept { return !attachmentId.empty(); }
+
+    json::JsonValue toJson(bool includeInternalPath = false) const {
+        json::JsonValue obj = json::JsonValue::object();
+        obj.set("attachment_id", json::JsonValue(attachmentId));
+        if (!filename.empty()) obj.set("filename", json::JsonValue(filename));
+        if (!mimeType.empty()) obj.set("mime_type", json::JsonValue(mimeType));
+        if (!category.empty()) obj.set("category", json::JsonValue(category));
+        if (sizeBytes > 0) obj.set("size_bytes", json::JsonValue(sizeBytes));
+        if (!sha256.empty()) obj.set("sha256", json::JsonValue(sha256));
+        if (createdAt > 0) obj.set("created_at", json::JsonValue(createdAt));
+        if (!uploader.empty()) obj.set("uploader", json::JsonValue(uploader));
+        if (!convType.empty()) obj.set("conversation_type", json::JsonValue(convType));
+        if (!targetUser.empty()) obj.set("target_user", json::JsonValue(targetUser));
+        if (!roomName.empty()) obj.set("room_name", json::JsonValue(roomName));
+        if (includeInternalPath && !storagePath.empty()) {
+            obj.set("storage_path", json::JsonValue(storagePath));
+        }
+        if (!msgId.empty()) obj.set("msg_id", json::JsonValue(msgId));
+        return obj;
+    }
+
+    static AttachmentMetadata fromJson(const json::JsonValue& v) {
+        AttachmentMetadata att;
+        if (!v.isObject()) return att;
+        att.attachmentId = v.getString("attachment_id");
+        att.filename = v.getString("filename");
+        att.mimeType = v.getString("mime_type");
+        att.category = v.getString("category");
+        att.sizeBytes = v.getInt("size_bytes", 0);
+        att.sha256 = v.getString("sha256");
+        att.createdAt = v.getInt("created_at", 0);
+        att.uploader = v.getString("uploader");
+        att.convType = v.getString("conversation_type");
+        att.targetUser = v.getString("target_user");
+        att.roomName = v.getString("room_name");
+        att.storagePath = v.getString("storage_path");
+        att.msgId = v.getString("msg_id");
+        return att;
+    }
+};
+
 struct HistoryItem {
     std::string msgId;
     std::string type;       // "public", "direct", "room"
@@ -25,6 +82,7 @@ struct HistoryItem {
     std::string room;
     std::string content;
     int64_t timestamp{0};
+    AttachmentMetadata attachment;
 };
 
 struct StructuredMessage {
@@ -63,6 +121,7 @@ struct StructuredMessage {
     std::string afterId;                   // Message ID cursor for history pagination (newer messages)
     bool hasMore{false};                   // Indicates more history messages available
     std::vector<HistoryItem> historyItems; // Retrieved history items for history_resp
+    AttachmentMetadata attachment;         // Optional attachment metadata reference
 
     // Serialize to compact single-line JSON string without delimiter
     std::string serialize() const {
@@ -99,6 +158,11 @@ struct StructuredMessage {
         if (!withUser.empty()) obj.set("with", json::JsonValue(withUser));
         if (!beforeId.empty()) obj.set("before_id", json::JsonValue(beforeId));
         if (!afterId.empty()) obj.set("after_id", json::JsonValue(afterId));
+
+        if (attachment.hasId()) {
+            const bool includeInternal = (type == TYPE_ATTACHMENT_REGISTER_REQ || type == TYPE_ATTACHMENT_GET_RESP);
+            obj.set("attachment", attachment.toJson(includeInternal));
+        }
 
         if (!users.empty() || type == TYPE_USER_LIST_RESP) {
             json::JsonValue arr = json::JsonValue::array();
@@ -143,6 +207,9 @@ struct StructuredMessage {
                 if (!item.room.empty()) m.set("room", json::JsonValue(item.room));
                 m.set("content", json::JsonValue(item.content));
                 m.set("timestamp", json::JsonValue(item.timestamp));
+                if (item.attachment.hasId()) {
+                    m.set("attachment", item.attachment.toJson(false));
+                }
                 arr.arrVal.push_back(std::move(m));
             }
             obj.set("messages", arr);
@@ -290,6 +357,11 @@ struct StructuredMessage {
         outMsg.afterId = root.getString("after_id");
         outMsg.hasMore = root.getBool("has_more", false);
 
+        const auto& attVal = root.get("attachment");
+        if (attVal.isObject()) {
+            outMsg.attachment = AttachmentMetadata::fromJson(attVal);
+        }
+
         const auto& usersVal = root.get("users");
         if (usersVal.isArray()) {
             for (const auto& item : usersVal.arrVal) {
@@ -341,6 +413,10 @@ struct StructuredMessage {
                     hi.room = item.getString("room");
                     hi.content = item.getString("content");
                     hi.timestamp = item.getInt("timestamp", 0);
+                    const auto& itemAtt = item.get("attachment");
+                    if (itemAtt.isObject()) {
+                        hi.attachment = AttachmentMetadata::fromJson(itemAtt);
+                    }
                     outMsg.historyItems.push_back(std::move(hi));
                 }
             }
@@ -394,7 +470,7 @@ struct StructuredMessage {
                 return false;
             }
         } else if (type == TYPE_MSG_SEND) {
-            if (content.empty()) {
+            if (content.empty() && !attachment.hasId()) {
                 outErr = "Message content cannot be empty";
                 return false;
             }
@@ -408,7 +484,7 @@ struct StructuredMessage {
                 outErr = "Broadcast message requires 'from'";
                 return false;
             }
-            if (content.empty()) {
+            if (content.empty() && !attachment.hasId()) {
                 outErr = "Broadcast message requires 'content'";
                 return false;
             }
@@ -417,7 +493,7 @@ struct StructuredMessage {
                 outErr = "Direct message requires 'to' recipient";
                 return false;
             }
-            if (content.empty()) {
+            if (content.empty() && !attachment.hasId()) {
                 outErr = "Direct message content cannot be empty";
                 return false;
             }
@@ -426,7 +502,7 @@ struct StructuredMessage {
                 outErr = "Direct message requires 'from' and 'to'";
                 return false;
             }
-            if (content.empty()) {
+            if (content.empty() && !attachment.hasId()) {
                 outErr = "Direct message requires 'content'";
                 return false;
             }
@@ -454,8 +530,20 @@ struct StructuredMessage {
                 outErr = "Room message requires 'room' name";
                 return false;
             }
-            if (content.empty()) {
+            if (content.empty() && !attachment.hasId()) {
                 outErr = "Room message content cannot be empty";
+                return false;
+            }
+        } else if (type == TYPE_ATTACHMENT_REGISTER_REQ) {
+            if (!attachment.hasId() || attachment.filename.empty() || attachment.mimeType.empty() ||
+                attachment.category.empty() || attachment.sizeBytes <= 0 ||
+                attachment.storagePath.empty() || attachment.sha256.empty()) {
+                outErr = "Attachment registration requires complete metadata";
+                return false;
+            }
+        } else if (type == TYPE_ATTACHMENT_GET_REQ) {
+            if (!attachment.hasId()) {
+                outErr = "Attachment lookup requires attachment_id";
                 return false;
             }
         } else if (type == TYPE_ROOM_LIST_REQ) {
