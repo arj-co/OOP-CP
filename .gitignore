@@ -78,6 +78,7 @@ chat_client
 node_modules/
 dist/
 third_party/
+bridge/.env.local
 
 
 # User-uploaded attachments and temporary upload files
