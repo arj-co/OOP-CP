@@ -9,15 +9,14 @@
  *   (no "delivered" or "read" states — not provided by this protocol)
  */
 import { Fragment, useEffect, useRef } from 'react';
-import type { ChatMessage, MessageStatus } from '../types';
-import { IcFlightRecorder } from './icons';
+import type { AttachmentMetadata, ChatMessage, MessageStatus } from '../types';
 import AttachmentCard from './AttachmentCard';
 
 interface MessageFeedProps {
   messages: ChatMessage[];
   currentUser: string;
-  onSelectMessage?: (msg: ChatMessage) => void;
   fetchAttachmentUrl?: (attachmentId: string, download?: boolean) => Promise<string>;
+  onOpenLightbox?: (attachment: AttachmentMetadata, url: string) => void;
 }
 
 const initials = (name: string) => name.slice(0, 2).toUpperCase();
@@ -71,7 +70,12 @@ function StatusBadge({ status, kind: _kind }: { status?: MessageStatus; kind: st
   return null;
 }
 
-export default function MessageFeed({ messages, currentUser: _currentUser, onSelectMessage, fetchAttachmentUrl }: MessageFeedProps) {
+export default function MessageFeed({
+  messages,
+  currentUser: _currentUser,
+  fetchAttachmentUrl,
+  onOpenLightbox,
+}: MessageFeedProps) {
   const feedRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
@@ -122,12 +126,19 @@ export default function MessageFeed({ messages, currentUser: _currentUser, onSel
             <div className="date-divider__line" />
           </div>
 
-          {msgs.map(msg => {
+          {msgs.map((msg, idx) => {
             const isOwn = msg.own === true;
             const isSystem = msg.kind === 'system';
             const isError = msg.kind === 'error';
             const isPrivate = msg.kind === 'private';
             const isRoom = msg.kind === 'room';
+            const prevMsg = idx > 0 ? msgs[idx - 1] : undefined;
+            const isGrouped =
+              !!prevMsg &&
+              prevMsg.kind !== 'system' &&
+              prevMsg.kind !== 'error' &&
+              prevMsg.own === msg.own &&
+              prevMsg.sender === msg.sender;
 
             /* System / error rows — centered */
             if (isSystem || isError) {
@@ -144,19 +155,23 @@ export default function MessageFeed({ messages, currentUser: _currentUser, onSel
             return (
               <div
                 key={msg.id}
-                className={`message-row${isOwn ? ' own' : ''}`}
+                className={`message-row${isOwn ? ' own' : ''}${isGrouped ? ' grouped' : ''}`}
                 role="listitem"
               >
-                {/* Avatar — only for incoming */}
+                {/* Avatar — only for first incoming message in a consecutive group */}
                 {!isOwn && (
-                  <div className="message-avatar" title={msg.sender}>
-                    {initials(msg.sender)}
-                  </div>
+                  isGrouped ? (
+                    <div className="message-avatar-spacer" aria-hidden="true" />
+                  ) : (
+                    <div className="message-avatar" title={msg.sender}>
+                      {initials(msg.sender)}
+                    </div>
+                  )
                 )}
 
                 <div className="message-content">
-                  {/* Header (sender + tags + time) — incoming only */}
-                  {!isOwn && (
+                  {/* Header (sender + tags + time) — incoming first in group only */}
+                  {!isOwn && !isGrouped && (
                     <div className="message-header">
                       <span className="message-sender">{msg.sender}</span>
                       {isPrivate && <span className="chip" style={{ fontSize: 10, padding: '1px 5px' }}>Private</span>}
@@ -165,30 +180,18 @@ export default function MessageFeed({ messages, currentUser: _currentUser, onSel
                     </div>
                   )}
 
-                  {/* Bubble & Actions */}
+                  {/* Bubble */}
                   <div className="message-bubble-wrap">
                     <div className={`message-bubble${isPrivate && !isOwn ? ' private' : ''}`}>
                       {msg.attachment && fetchAttachmentUrl && (
                         <AttachmentCard
                           attachment={msg.attachment}
                           fetchAttachmentUrl={fetchAttachmentUrl}
+                          onOpenLightbox={onOpenLightbox}
                         />
                       )}
                       {msg.body && <div className={msg.attachment ? 'message-caption' : undefined}>{msg.body}</div>}
                     </div>
-                    {onSelectMessage && (
-                      <button
-                        className="btn-msg-inspect"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectMessage(msg);
-                        }}
-                        title="Open in Message Flight Recorder"
-                        aria-label="Inspect message"
-                      >
-                        <IcFlightRecorder size={12} />
-                      </button>
-                    )}
                   </div>
 
                   {/* Own message: time + status (no simulated states) */}

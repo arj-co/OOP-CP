@@ -1,6 +1,7 @@
 /** One-to-one voice/video call UI and WebRTC peer connection lifecycle. */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ActiveCallState, CallSignal } from '../types';
+import { IcMaximize, IcMinimize, IcPhone } from './icons';
 
 interface CallOverlayProps {
   call: ActiveCallState | null;
@@ -36,6 +37,7 @@ export default function CallOverlay({
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState('Preparing call');
+  const [minimized, setMinimized] = useState(false);
 
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -284,6 +286,36 @@ export default function CallOverlay({
     setCameraEnabled(next);
   };
 
+  if (minimized && call) {
+    return (
+      <div className="floating-call-pill" role="region" aria-label={`Active call with ${call.peer}`}>
+        <IcPhone size={15} />
+        <div className="floating-call-pill__info">
+          <strong>{call.peer}</strong>
+          <span>{callStatusLabel}</span>
+        </div>
+        <audio className="call-audio-output" ref={bindRemoteAudio} autoPlay />
+        <button
+          type="button"
+          className="btn btn-ghost btn-icon"
+          onClick={() => setMinimized(false)}
+          title="Expand call"
+          aria-label="Expand call"
+        >
+          <IcMaximize size={14} />
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+          onClick={() => end()}
+        >
+          Hang up
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="call-overlay" role="presentation">
       <section className="call-panel" role="dialog" aria-modal="true" aria-label="Voice and video call">
@@ -294,9 +326,20 @@ export default function CallOverlay({
                 <div className="call-panel__eyebrow">{call.mode === 'video' ? 'Video call' : 'Voice call'}</div>
                 <h2>{call.peer}</h2>
               </div>
-              <span className={`call-status${call.status === 'active' ? ' is-active' : ''}`}>
-                {callStatusLabel}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className={`call-status${call.status === 'active' ? ' is-active' : ''}`}>
+                  {callStatusLabel}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setMinimized(true)}
+                  title="Minimize call"
+                  aria-label="Minimize call"
+                >
+                  <IcMinimize size={14} />
+                </button>
+              </div>
             </header>
 
             {isIncomingRinging ? (
