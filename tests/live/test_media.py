@@ -82,7 +82,7 @@ with sync_playwright() as p:
     def join_meeting(d):
         d.nav('chats')
         d.page.click(f'#ctx-room-{ROOM}')
-        d.page.click('.room-meeting-start')
+        d.page.click('#room-meeting-btn')
 
     join_meeting(alice); join_meeting(bob)
     wait(lambda: alice.js(PLAYING, '.meeting-tile video') == 1 and bob.js(PLAYING, '.meeting-tile video') == 1, 'meeting video both ways', 40,
