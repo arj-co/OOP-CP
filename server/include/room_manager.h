@@ -75,6 +75,7 @@ public:
     // Get member usernames of a room (requester must be an authorized member)
     bool getRoomMemberNames(const std::string& roomName, SOCKET requesterSocket,
                             std::vector<std::string>& outMembers, std::string& outCanonicalRoom,
+                            int64_t& outInstanceId,
                             std::string& outErrCode, std::string& outErrMsg) const;
 
     // Retrieve active instance ID for a room if requester is an active member

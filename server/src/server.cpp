@@ -1012,8 +1012,9 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
 
                         std::vector<std::string> allMembers;
                         std::string canonRoom;
+                        int64_t roomInstanceId = 0;
                         std::string errCode, errMsg;
-                        if (!m_roomManager.getRoomMemberNames(msg.room, clientSocket, allMembers, canonRoom, errCode, errMsg)) {
+                        if (!m_roomManager.getRoomMemberNames(msg.room, clientSocket, allMembers, canonRoom, roomInstanceId, errCode, errMsg)) {
                             auto errResp = protocol::StructuredMessage::createError(errCode, errMsg, msg.id);
                             ClientManager::sendAll(clientSocket, errResp.serializeWire(), registeredUsername, &m_logger);
                             continue;
@@ -1039,7 +1040,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         }
 
                         auto resp = protocol::StructuredMessage::createRoomMembersResp(
-                            canonRoom, pageMembers, totalMembers, page, totalPages, msg.id);
+                            canonRoom, pageMembers, totalMembers, page, totalPages, roomInstanceId, msg.id);
                         if (resp.serializeWire().size() > protocol::MAX_MESSAGE_SIZE) {
                             auto errResp = protocol::StructuredMessage::createError(
                                 protocol::ERR_MESSAGE_TOO_LARGE, "Room members response exceeds wire limit", msg.id);

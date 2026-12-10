@@ -2,7 +2,7 @@
  * App.tsx — Root application. Manages navigation, context state,
  * and wires the protocol hook to all views.
  */
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, lazy, Suspense } from 'react';
 import type { NavView, ChatContext } from './types';
 import { useChatSocket } from './hooks/useChatSocket';
 
@@ -15,10 +15,13 @@ import HistoryView from './components/HistoryView';
 import LabView from './components/LabView';
 import CallOverlay from './components/CallOverlay';
 
+const GroupMeetingOverlay = lazy(() => import('./components/GroupMeetingOverlay'));
+
 export default function App() {
   const api = useChatSocket();
   const [activeView, setActiveView] = useState<NavView>('chats');
   const [activeContext, setActiveContext] = useState<ChatContext>({ type: 'global' });
+  const [meetingRoom, setMeetingRoom] = useState<string | null>(null);
 
   // Track the last registration error message to surface in the login modal
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -77,6 +80,7 @@ export default function App() {
           api={api}
           activeContext={activeContext}
           onContextChange={setActiveContext}
+          onJoinRoomMeeting={setMeetingRoom}
         />
       )}
 
@@ -164,6 +168,15 @@ export default function App() {
         markActive={api.markCallActive}
         clearError={api.clearCallError}
       />
+      {meetingRoom && (
+        <Suspense fallback={<div className="meeting-module-loading">Loading meeting…</div>}>
+          <GroupMeetingOverlay
+            roomName={meetingRoom}
+            getCredentials={api.getRoomMeetingCredentials}
+            onClose={() => setMeetingRoom(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

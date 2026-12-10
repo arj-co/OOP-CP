@@ -20,6 +20,9 @@ export interface BridgeConfig {
   turnUrls: string[];
   turnSharedSecret: string;
   turnCredentialTtlSeconds: number;
+  livekitUrl: string;
+  livekitApiKey: string;
+  livekitApiSecret: string;
 }
 
 function parseUrlList(value: string | undefined, fallback = ''): string[] {
@@ -93,6 +96,9 @@ export function loadConfig(): BridgeConfig {
   const turnUrls = parseUrlList(process.env.TURN_URLS);
   const turnSharedSecret = process.env.TURN_SHARED_SECRET || '';
   const turnCredentialTtlSeconds = parseInt(process.env.TURN_CREDENTIAL_TTL_SECONDS || '600', 10);
+  const livekitUrl = process.env.LIVEKIT_URL || '';
+  const livekitApiKey = process.env.LIVEKIT_API_KEY || '';
+  const livekitApiSecret = process.env.LIVEKIT_API_SECRET || '';
 
   return {
     bridgeHost,
@@ -111,5 +117,8 @@ export function loadConfig(): BridgeConfig {
     turnCredentialTtlSeconds: isNaN(turnCredentialTtlSeconds) || turnCredentialTtlSeconds < 60
       ? 600
       : turnCredentialTtlSeconds,
+    livekitUrl,
+    livekitApiKey,
+    livekitApiSecret,
   };
 }

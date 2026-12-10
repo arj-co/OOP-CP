@@ -18,6 +18,9 @@ never crosses the LAN. Account and certificate setup is documented in
 | C++ port | `TCP_PORT` | `8080` | Local C++ server port. |
 | Max frame | `MAX_PAYLOAD_SIZE` | `16384` | Maximum newline-framed request size in bytes. |
 | Ping interval | `PING_INTERVAL_MS` | `30000` | WebSocket heartbeat interval; `0` disables it. |
+| LiveKit server URL | `LIVEKIT_URL` | unset | WebSocket URL for the LiveKit SFU, such as `wss://meet.example.com`. |
+| LiveKit API key | `LIVEKIT_API_KEY` | unset | Server-side key used to sign room meeting tokens. |
+| LiveKit API secret | `LIVEKIT_API_SECRET` | unset | Server-side secret; never expose it to the browser. |
 
 The bridge refuses to start without a certificate and private key. It supports
 TLS 1.2 and newer. Do not configure an unencrypted WebSocket fallback.
@@ -58,6 +61,19 @@ devices.
 
 The console client connects directly to `127.0.0.1:8080` on the server machine;
 it is not a remote-network client.
+
+## Room video meetings
+
+Group video meetings use LiveKit separately from the chat server. Set
+`LIVEKIT_URL`, `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` in the bridge
+environment. The bridge asks the C++ server to confirm room membership before
+issuing a five-minute, room-scoped token. Without these values, the app reports
+that group meetings are not configured.
+
+The LiveKit service must be reachable by every meeting device. In particular,
+a phone cannot use a LiveKit URL that resolves only to `localhost` on the
+laptop. See [`ROOM_VIDEO_MEETINGS.md`](../docs/ROOM_VIDEO_MEETINGS.md) for the
+meeting flow and later feature phases.
 
 ## Integration tests
 
