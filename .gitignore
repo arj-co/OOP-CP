@@ -85,3 +85,4 @@ bridge/.env.local
 storage/
 storage/attachments/
 *.part
+__pycache__/

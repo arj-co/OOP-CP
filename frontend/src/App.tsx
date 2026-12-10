@@ -13,6 +13,7 @@ import PeopleView from './components/PeopleView';
 import RoomsView from './components/RoomsView';
 import HistoryView from './components/HistoryView';
 import LabView from './components/LabView';
+import SecurityView, { VerifyContactDialog } from './components/SecurityView';
 import CallOverlay from './components/CallOverlay';
 
 const GroupMeetingOverlay = lazy(() => import('./components/GroupMeetingOverlay'));
@@ -73,7 +74,17 @@ export default function App() {
         username={api.username}
         status={api.status}
         onDisconnect={api.disconnect}
+        securityAttention={!!api.security && (
+          api.security.status !== 'ready' || !!api.security.unsavedRecoveryKey || api.security.verificationRequests.length > 0
+        )}
       />
+
+      {activeView === 'security' && (
+        <SecurityView security={api.security} actions={api.securityActions} knownUsers={api.onlineUsers} />
+      )}
+      {api.security && api.security.verificationRequests.length > 0 && (
+        <VerifyContactDialog security={api.security} actions={api.securityActions} />
+      )}
 
       {activeView === 'chats' && (
         <ChatsView

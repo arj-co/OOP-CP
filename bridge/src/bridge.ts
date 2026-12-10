@@ -22,6 +22,7 @@ import {
   type ConversationScope,
   type DownloadAuthResult,
 } from './attachments.js';
+import { DirectoryError, E2eeDirectory } from './e2ee-directory.js';
 
 interface ClientSession {
   id: string;
@@ -56,6 +57,7 @@ export class ChatWebSocketBridge {
   private isShuttingDown: boolean = false;
   private authStore: AuthSessionStore;
   private attachmentService: AttachmentService;
+  private e2eeDirectory: E2eeDirectory;
   private rpcCounter: number = 0;
   private pendingBridgeRpcs: Map<
     string,
@@ -83,6 +85,11 @@ export class ChatWebSocketBridge {
       resolvedMaxBytes,
       authorizer
     );
+    this.e2eeDirectory = new E2eeDirectory(path.join(path.dirname(resolvedStorageDir), 'e2ee'));
+  }
+
+  public getE2eeDirectory(): E2eeDirectory {
+    return this.e2eeDirectory;
   }
 
   public getAttachmentService(): AttachmentService {
@@ -668,8 +675,101 @@ export class ChatWebSocketBridge {
       return;
     }
 
+    if (pathname.startsWith('/api/e2ee/')) {
+      await this.handleE2eeRequest(req, res, pathname);
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not Found');
+  }
+
+  /** Pushes a small "something changed" hint to browsers; it carries no secret. */
+  private notifyE2ee(event: 'mailbox' | 'devices', account: string, onlyAccount: boolean): void {
+    const frame = JSON.stringify({ version: 1, type: 'e2ee_notify', event, account });
+    for (const session of this.sessions.values()) {
+      if (!session.identity || session.ws.readyState !== WebSocket.OPEN) continue;
+      if (onlyAccount && session.identity.username.toLowerCase() !== account.toLowerCase()) continue;
+      session.ws.send(frame);
+    }
+  }
+
+  /**
+   * Public-key directory, device mailbox, and encrypted backups for browser E2EE.
+   * Everything stored here is public or ciphertext; see e2ee-directory.ts.
+   */
+  private async handleE2eeRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    const identity = this.authStore.verifyBearerHeader(req.headers.authorization);
+    if (!identity) {
+      req.resume();
+      this.sendJson(res, 401, { error: 'Authentication required', code: 'ERR_UNAUTHORIZED' });
+      return;
+    }
+    const directory = this.e2eeDirectory;
+    const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+    try {
+      if (req.method === 'GET' && pathname.startsWith('/api/e2ee/devices/')) {
+        const account = decodeURIComponent(pathname.slice('/api/e2ee/devices/'.length));
+        if (!account || account.length > 64) throw new DirectoryError(400, 'ERR_E2EE_ACCOUNT', 'Invalid account name');
+        this.sendJson(res, 200, { signed: directory.getManifest(account) });
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/e2ee/backup') {
+        this.sendJson(res, 200, { backups: directory.getBackups(identity.username) });
+        return;
+      }
+      if (req.method !== 'POST') {
+        this.sendJson(res, 404, { error: 'Not found', code: 'ERR_NOT_FOUND' });
+        return;
+      }
+      const body = await this.readJsonBody(req, 9 * 1024 * 1024);
+      switch (pathname) {
+        case '/api/e2ee/devices': {
+          const manifest = directory.putManifest(
+            identity.username,
+            { manifest: text(body.manifest), signature: text(body.signature) },
+            body.reset === true,
+          );
+          this.notifyE2ee('devices', identity.username, false);
+          this.sendJson(res, 200, { version: manifest.version });
+          return;
+        }
+        case '/api/e2ee/keypackages': {
+          const packages = Array.isArray(body.packages) ? (body.packages as string[]) : [];
+          const fallback = typeof body.fallback === 'string' ? body.fallback : undefined;
+          this.sendJson(res, 200, { available: directory.putKeyPackages(identity.username, text(body.device_id), packages, fallback) });
+          return;
+        }
+        case '/api/e2ee/keypackages/claim': {
+          this.sendJson(res, 200, { packages: directory.claimKeyPackages(text(body.account)) });
+          return;
+        }
+        case '/api/e2ee/mailbox': {
+          const toAccount = text(body.to_account);
+          directory.postMailbox(toAccount, text(body.to_device), identity.username, text(body.payload));
+          this.notifyE2ee('mailbox', toAccount, true);
+          this.sendJson(res, 200, { status: 'ok' });
+          return;
+        }
+        case '/api/e2ee/mailbox/drain': {
+          this.sendJson(res, 200, { items: directory.drainMailbox(identity.username, text(body.device_id)) });
+          return;
+        }
+        case '/api/e2ee/backup': {
+          directory.putBackup(identity.username, text(body.device_id), text(body.blob));
+          this.sendJson(res, 200, { status: 'ok' });
+          return;
+        }
+        default:
+          this.sendJson(res, 404, { error: 'Not found', code: 'ERR_NOT_FOUND' });
+      }
+    } catch (error) {
+      if (error instanceof DirectoryError) {
+        this.sendJson(res, error.status, { error: error.message, code: error.code });
+      } else {
+        this.sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid request', code: 'ERR_E2EE_REQUEST' });
+      }
+    }
   }
 
   private sendBridgeRpc(wsSessionId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -921,26 +1021,16 @@ export class ChatWebSocketBridge {
         signal_id: crypto.randomUUID(),
         from: identity.username,
       };
-      if (signalType === 'offer' || signalType === 'answer') {
-        const description = frame.description as Record<string, unknown> | undefined;
-        if (!description || description.type !== signalType || typeof description.sdp !== 'string' || description.sdp.length > 12000) {
-          this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Invalid call session description.');
-          return true;
-        }
-        outbound.signal_type = signalType;
-        outbound.description = description;
-      } else if (signalType === 'ice_candidate') {
-        const candidate = frame.candidate as Record<string, unknown> | undefined;
-        if (!candidate || typeof candidate.candidate !== 'string' || candidate.candidate.length > 4096) {
-          this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Invalid network candidate.');
-          return true;
-        }
-        outbound.signal_type = signalType;
-        outbound.candidate = candidate;
-      } else {
-        this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Unknown call signal type.');
+      // Offers, answers and ICE candidates are sealed by the browsers with the
+      // verified MLS conversation key, so the bridge cannot read or alter the
+      // DTLS fingerprints that authenticate the media connection.
+      const sealed = frame.sealed;
+      if (signalType !== 'sealed' || typeof sealed !== 'string' || !sealed.startsWith('MLS1:') || sealed.length > 24000) {
+        this.failCall(session, 'ERR_CALL_INVALID_SIGNAL', 'Call signaling must be sealed with the verified conversation key.');
         return true;
       }
+      outbound.signal_type = 'sealed';
+      outbound.sealed = sealed;
       this.sendCallFrame(peerSessionId, outbound);
       return true;
     }

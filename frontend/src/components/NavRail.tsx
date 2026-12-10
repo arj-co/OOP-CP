@@ -7,6 +7,7 @@ import {
   IcRoom,
   IcHistory,
   IcLab,
+  IcShield,
   IcLogo,
   IcLogout,
 } from './icons';
@@ -19,6 +20,8 @@ interface NavRailProps {
   status: ConnectionStatus;
   onDisconnect: () => void;
   unreadCount?: number;
+  /** True when encryption needs the user's attention (unlinked device, key to save, pending verification). */
+  securityAttention?: boolean;
 }
 
 const NAV_ITEMS: { view: NavView; label: string; Icon: React.FC<{ size?: number }> }[] = [
@@ -26,6 +29,7 @@ const NAV_ITEMS: { view: NavView; label: string; Icon: React.FC<{ size?: number 
   { view: 'people',  label: 'People',     Icon: IcPeople },
   { view: 'rooms',   label: 'Rooms',      Icon: IcRoom },
   { view: 'history', label: 'History',    Icon: IcHistory },
+  { view: 'security', label: 'Security',  Icon: IcShield },
   { view: 'lab',     label: 'System Lab', Icon: IcLab },
 ];
 
@@ -38,6 +42,7 @@ export default function NavRail({
   username,
   status,
   onDisconnect,
+  securityAttention,
 }: NavRailProps) {
   return (
     <nav className="nav-rail" aria-label="Main navigation">
@@ -60,6 +65,7 @@ export default function NavRail({
             title={label}
           >
             <Icon size={18} />
+            {view === 'security' && securityAttention && <span className="nav-rail__badge" aria-label="Needs attention" />}
           </button>
         ))}
       </div>

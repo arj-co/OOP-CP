@@ -12,7 +12,7 @@
  * 6. System Lab: Real connection metrics (uptime, inbound/outbound frame and byte counters).
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AttachmentMetadata,
   ActiveCallState,
@@ -28,33 +28,18 @@ import type {
 } from '../types';
 import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 import { loadLocalMlsDevice, type LocalMlsDevice } from '../crypto/vault';
+import { createHttpDirectory } from '../crypto/directory';
+import { E2eeSession, VerificationRequiredError, type SessionSnapshot } from '../crypto/session';
 import { decodeMlsControl, decodeMlsMessage, encodeMlsControl, encodeMlsMessage } from '../crypto/wire';
-import { deriveDeviceSafetyCode } from '../crypto/mls';
 import { decryptAttachment, encryptAttachment, type EncryptedAttachmentDescriptor } from '../crypto/attachments';
 
 // ── Counter for correlation IDs ────────────────────────────────────────────
 let _reqCounter = 0;
 const makeId = () => `fe-${++_reqCounter}-${Date.now()}`;
 
-interface PendingDirectMessage {
-  localId: string;
-  content: string;
-  wireAttachment?: AttachmentMetadata;
-  displayAttachment?: AttachmentMetadata;
-  attachmentSecret?: EncryptedAttachmentDescriptor;
-}
-
 interface DecryptedDirectPayload {
   text: string;
   attachment?: EncryptedAttachmentDescriptor;
-}
-
-function directGroupId(a: string, aDevice: string, b: string, bDevice: string): string {
-  const pair = [
-    { account: a.toLocaleLowerCase('en-US'), deviceId: aDevice },
-    { account: b.toLocaleLowerCase('en-US'), deviceId: bDevice },
-  ].sort((left, right) => `${left.account}\u0000${left.deviceId}`.localeCompare(`${right.account}\u0000${right.deviceId}`));
-  return `dm-v1:${JSON.stringify(pair)}`;
 }
 
 function decodePackage(value: string): Uint8Array {
@@ -87,7 +72,9 @@ interface ServerFrame {
   peer?: string;
   role?: 'caller' | 'callee';
   signal_id?: string;
-  signal_type?: 'offer' | 'answer' | 'ice_candidate';
+  signal_type?: 'offer' | 'answer' | 'ice_candidate' | 'sealed';
+  sealed?: string;
+  account?: string;
   description?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   // msg_broadcast, msg_direct, room_msg
@@ -119,9 +106,23 @@ interface ServerFrame {
 }
 
 // ── Hook API ───────────────────────────────────────────────────────────────
+export interface SecurityActions {
+  describeContact(account: string): Promise<void>;
+  verifyContact(account: string, fingerprint: string): Promise<void>;
+  declineVerification(account: string): void;
+  linkDevice(recoveryKey: string): Promise<{ restoredMessages: number }>;
+  revokeDevice(deviceId: string, recoveryKey: string): Promise<void>;
+  resetIdentity(): Promise<void>;
+  confirmRecoveryKeySaved(): Promise<void>;
+  backupNow(): Promise<number>;
+}
+
 export interface ChatSocketAPI {
   status: ConnectionStatus;
   username: string | null;
+  /** End-to-end encryption state for the Security panel; null until keys are loaded. */
+  security: SessionSnapshot | null;
+  securityActions: SecurityActions;
   call: ActiveCallState | null;
   callSignals: CallSignal[];
   callError: string | null;
@@ -264,9 +265,12 @@ export function useChatSocket(): ChatSocketAPI {
   const pendingLoginRef = useRef<{ username: string; password: string; mode: 'login' | 'register' } | null>(null);
   const mlsRef = useRef<LocalMlsDevice | null>(null);
   const mlsInitRef = useRef<Promise<LocalMlsDevice> | null>(null);
-  const directHandshakeSent = useRef(new Set<string>());
-  const directLocalPackages = useRef(new Map<string, Uint8Array>());
-  const directPendingMessages = useRef(new Map<string, PendingDirectMessage[]>());
+  const sessionRef = useRef<E2eeSession | null>(null);
+  const sessionInitRef = useRef<Promise<E2eeSession> | null>(null);
+  const sealedDirectFrames = useRef(new Map<string, string[]>());
+  const handleFrameRef = useRef<((raw: string) => void) | null>(null);
+  const callSignalQueue = useRef<Promise<void>>(Promise.resolve());
+  const [security, setSecurity] = useState<SessionSnapshot | null>(null);
   const attachmentSecrets = useRef(new Map<string, EncryptedAttachmentDescriptor>());
   const attachmentWireMetadata = useRef(new Map<string, AttachmentMetadata>());
   const directReceiveQueue = useRef<Promise<void>>(Promise.resolve());
@@ -407,142 +411,50 @@ export function useChatSocket(): ChatSocketAPI {
     return mlsInitRef.current;
   }, []);
 
-  const flushPendingDirectMessages = useCallback(async (
-    local: LocalMlsDevice,
-    account: string,
-    recipient: string,
-    groupId: string,
-  ) => {
-    const pending = directPendingMessages.current.get(account) ?? [];
-    for (const message of pending) {
-      const payload: DecryptedDirectPayload = {
-        text: message.content,
-        ...(message.attachmentSecret ? { attachment: message.attachmentSecret } : {}),
-      };
-      const encrypted = await local.device.encrypt(groupId, JSON.stringify(payload));
-      const id = makeId();
-      pendingAcks.current.set(id, message.localId);
-      const sent = sendFrame({
-        version: 1, type: 'msg_direct_req', id, to: recipient,
-        content: encodeMlsMessage(encrypted),
-        ...(message.wireAttachment ? { attachment: message.wireAttachment } : {}),
+  /**
+   * The E2EE session links this browser's MLS device to the account identity
+   * (recovery key, signed device list, verified contacts). See crypto/session.ts.
+   */
+  const ensureSession = useCallback((): Promise<E2eeSession> => {
+    if (sessionRef.current) return Promise.resolve(sessionRef.current);
+    if (!sessionInitRef.current) {
+      const account = usernameRef.current;
+      if (!account) return Promise.reject(new Error('Sign in before setting up encrypted chat'));
+      sessionInitRef.current = ensureMlsDevice().then(async local => {
+        const directory = createHttpDirectory(() => httpBaseUrlRef.current, () => authTokenRef.current);
+        const session: E2eeSession = new E2eeSession(account, local, directory, () => {
+          void session.snapshot().then(snapshot => {
+            if (sessionRef.current === session || !sessionRef.current) setSecurity(snapshot);
+          });
+        });
+        await session.start();
+        sessionRef.current = session;
+        setSecurity(await session.snapshot());
+        return session;
+      }).catch(error => {
+        sessionInitRef.current = null;
+        throw error;
       });
-      if (sent) {
-        await local.persist();
-        setMessages(prev => prev.map(item => item.id === message.localId
-          ? { ...item, correlationId: id, status: 'pending', persistence: 'pending', pending: true }
-          : item));
-      } else {
-        pendingAcks.current.delete(id);
-        setMessages(prev => prev.map(item => item.id === message.localId
-          ? { ...item, status: 'failed', persistence: 'failed', pending: false }
-          : item));
-      }
     }
-    directPendingMessages.current.delete(account);
-  }, [sendFrame]);
+    return sessionInitRef.current;
+  }, [ensureMlsDevice]);
 
   const handleDirectEncryptionFrame = useCallback(async (frame: ServerFrame): Promise<{ handled: boolean; plaintext?: string; attachment?: AttachmentMetadata }> => {
     const from = frame.from;
     const content = frame.content ?? '';
     if (!from) return { handled: false };
-    const account = from.toLocaleLowerCase('en-US');
-    const control = decodeMlsControl(content);
-    const local = await ensureMlsDevice();
-    if (control?.type === 'key_package') {
-      const packageBytes = decodePackage(control.package);
-      const remote = { account, deviceId: control.device_id };
-      const inspected = await local.device.inspectKeyPackage(packageBytes);
-      if (inspected.account !== remote.account || inspected.deviceId !== remote.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
-        throw new Error('The received MLS key package identity or fingerprint is inconsistent');
-      }
-      if (!local.device.isPinnedDevice(remote, inspected.fingerprint)) {
-        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
-        const approved = window.prompt(
-          `Verify ${from}'s device through a separate trusted channel. Both devices should show the same safety code. Compare it by voice or in person; if it differs, cancel.\n\nSafety code: ${safetyCode}\n\nRemote fingerprint: ${inspected.fingerprint}\n\nEnter the safety code only after comparing it:`,
-        );
-        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) {
-          throw new Error(`Device ${from} was not verified. No message was decrypted or sent.`);
-        }
-        await local.device.pinDeviceKeyPackage(packageBytes, remote, inspected.fingerprint);
-        await local.persist();
-      } else {
-        await local.device.pinDeviceKeyPackage(packageBytes, remote, inspected.fingerprint);
-      }
-
-      const peerKey = `${account}\u0000${remote.deviceId}`;
-      const packageContext = `dm:${peerKey}`;
-      const wildcardContext = `dm:${account}\u0000*`;
-      let localPackage = directLocalPackages.current.get(peerKey) ?? local.device.getPendingKeyPackage(packageContext);
-      if (!localPackage) {
-        localPackage = directLocalPackages.current.get(`${account}\u0000*`) ?? local.device.getPendingKeyPackage(wildcardContext);
-        if (localPackage) {
-          local.device.bindPendingKeyPackageContext(wildcardContext, packageContext);
-          directLocalPackages.current.delete(`${account}\u0000*`);
-        }
-      }
-      if (!localPackage) localPackage = await local.device.createKeyPackage(packageContext);
-      directLocalPackages.current.set(peerKey, localPackage);
-      await local.persist();
-      if (!directHandshakeSent.current.has(account)) {
-        directHandshakeSent.current.add(account);
-        const sent = sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to: from,
-          content: encodeMlsControl({ version: 1, type: 'key_package',
-            device_id: local.device.identity.deviceId,
-            fingerprint: local.device.localFingerprint,
-            package: encodePackage(localPackage) }) });
-        if (!sent) directHandshakeSent.current.delete(account);
-      }
-
-      const localKey = `${local.device.identity.account}\u0000${local.device.identity.deviceId}`;
-      const groupId = directGroupId(local.device.identity.account, local.device.identity.deviceId, account, remote.deviceId);
-      if (localKey.localeCompare(peerKey) < 0 && !local.device.hasGroup(groupId)) {
-        await local.device.createGroup(groupId, localPackage);
-        const result = await local.device.addMember(groupId, packageBytes);
-        await local.persist();
-        sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to: from,
-          content: encodeMlsControl({ version: 1, type: 'welcome', group_id: groupId,
-            inviter_device_id: local.device.identity.deviceId,
-            inviter_package: encodePackage(localPackage),
-            welcome: encodePackage(result.welcome) }) });
-        await flushPendingDirectMessages(local, account, from, groupId);
-        directLocalPackages.current.delete(peerKey);
-      }
-      return { handled: true };
-    }
-    if (control?.type === 'welcome') {
-      const inviterPackage = decodePackage(control.inviter_package);
-      const inviter = await local.device.inspectKeyPackage(inviterPackage);
-      if (inviter.account !== account || inviter.deviceId !== control.inviter_device_id ||
-          !local.device.isPinnedDevice(inviter, inviter.fingerprint)) {
-        throw new Error('The MLS Welcome inviter has not been independently verified');
-      }
-      if (!local.device.hasGroup(control.group_id)) {
-        const peerKey = `${account}\u0000${inviter.deviceId}`;
-        const ownPackage = directLocalPackages.current.get(peerKey) ?? local.device.getPendingKeyPackage(`dm:${peerKey}`);
-        if (!ownPackage) throw new Error('The one-use local MLS key package for this conversation is missing');
-        await local.device.acceptWelcome(control.group_id, decodePackage(control.welcome), ownPackage);
-        await local.persist();
-      }
-      await flushPendingDirectMessages(local, account, from, control.group_id);
-      directLocalPackages.current.delete(`${account}\u0000${control.inviter_device_id}`);
-      return { handled: true };
-    }
-    if (control) return { handled: true };
-
+    // Conversation keys now arrive through the device mailbox; old in-band setup frames are ignored.
+    if (decodeMlsControl(content)) return { handled: true };
     const encrypted = decodeMlsMessage(content);
     if (!encrypted) return { handled: false };
-    const groupId = local.device.groupIds().find(id => {
-      if (!id.startsWith('dm-v1:')) return false;
-      try {
-        const members = JSON.parse(id.slice('dm-v1:'.length)) as Array<{ account: string }>;
-        return members.some(member => member.account === account);
-      } catch { return false; }
-    });
-    if (!groupId) throw new Error(`No verified MLS conversation exists for ${from}`);
-    const result = await local.device.process(groupId, encrypted);
-    await local.persist();
-    if (result.kind === 'state-update') return { handled: true };
+    const session = await ensureSession();
+    const local = session.store;
+    // A message this account sent from another of its devices is filed under the recipient.
+    const ownAccount = from.toLocaleLowerCase('en-US') === session.account;
+    const peer = ownAccount ? (frame.to ?? '') : from;
+    if (!peer) throw new Error('Direct message has no conversation partner');
+    const plaintext = await session.decryptDirect(peer, encrypted);
+    const result = { plaintext };
     let parsed: unknown;
     try { parsed = JSON.parse(result.plaintext); } catch { throw new Error('Encrypted message has an unsupported payload'); }
     if (!parsed || typeof parsed !== 'object' || typeof (parsed as { text?: unknown }).text !== 'string') {
@@ -572,7 +484,7 @@ export function useChatSocket(): ChatSocketAPI {
       throw new Error('Stored attachment has no MLS-protected decryption metadata');
     }
     return { handled: true, plaintext: payload.text, attachment: displayAttachment };
-  }, [ensureMlsDevice, flushPendingDirectMessages, sendFrame]);
+  }, [ensureSession]);
 
   const handleRoomEncryptionFrame = useCallback(async (frame: ServerFrame): Promise<void> => {
     const room = frame.room;
@@ -589,16 +501,9 @@ export function useChatSocket(): ChatSocketAPI {
       if (inspected.account !== joiner.account || inspected.deviceId !== joiner.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
         throw new Error('Room join MLS key package identity or fingerprint is inconsistent');
       }
-      if (!local.device.isPinnedDevice(joiner, inspected.fingerprint)) {
-        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
-        const approved = window.prompt(`Verify ${sender}'s device through a separate trusted channel before it joins #${room}. Compare this safety code with them out of band; cancel if it differs.\n\nSafety code: ${safetyCode}\n\nEnter the code after comparing it:`);
-        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) {
-          throw new Error(`Device ${sender} was not verified for room #${room}`);
-        }
-        await local.device.pinDeviceKeyPackage(joinerPackage, joiner, inspected.fingerprint);
-      } else {
-        await local.device.pinDeviceKeyPackage(joinerPackage, joiner, inspected.fingerprint);
-      }
+      // Trusted only if a verified account signed this device into its device list.
+      await (await ensureSession()).ensureTrustedDevice(joiner.account, joiner.deviceId, inspected.fingerprint);
+      await local.device.pinDeviceKeyPackage(joinerPackage, joiner, inspected.fingerprint);
       const groupId = local.device.getActiveRoomGroup(room);
       if (!groupId || !local.device.hasGroup(groupId)) throw new Error(`Room #${room} has no active MLS group on this device`);
       const members = local.device.groupMemberIdentities(groupId);
@@ -630,14 +535,9 @@ export function useChatSocket(): ChatSocketAPI {
       if (inspected.account !== expected.account || inspected.deviceId !== expected.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
         throw new Error('Room participant MLS identity or fingerprint is inconsistent');
       }
-      if (!local.device.isPinnedDevice(expected, inspected.fingerprint)) {
-        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
-        const approved = window.prompt(`Verify ${sender}'s device for room #${room} using another trusted channel.\n\nSafety code: ${safetyCode}\n\nEnter it after comparing it out of band:`);
-        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) throw new Error(`Device ${sender} was not verified for room #${room}`);
-        await local.device.pinDeviceKeyPackage(remotePackage, expected, inspected.fingerprint);
-      } else {
-        await local.device.pinDeviceKeyPackage(remotePackage, expected, inspected.fingerprint);
-      }
+      // Trusted only if a verified account signed this device into its device list.
+      await (await ensureSession()).ensureTrustedDevice(expected.account, expected.deviceId, inspected.fingerprint);
+      await local.device.pinDeviceKeyPackage(remotePackage, expected, inspected.fingerprint);
       const roomKey = room.toLocaleLowerCase('en-US');
       const knownGroup = roomExpectedGroups.current.get(roomKey);
       if (knownGroup && knownGroup !== control.group_id) throw new Error(`Room #${room} participant devices disagree about the MLS group`);
@@ -743,7 +643,7 @@ export function useChatSocket(): ChatSocketAPI {
         ...(displayAttachment ? { attachment: displayAttachment } : {}),
       }).catch(() => undefined);
     }
-  }, [appendMessage, ensureMlsDevice, sendFrame]);
+  }, [appendMessage, ensureMlsDevice, ensureSession, sendFrame]);
 
   const completeRoomAddIfReady = useCallback(async (key: string, local: LocalMlsDevice, room: string) => {
     const pending = pendingRoomAdds.current.get(key);
@@ -809,7 +709,7 @@ export function useChatSocket(): ChatSocketAPI {
           authTokenRef.current = typeof frame.auth_token === 'string' ? frame.auth_token : null;
           setUsername(uname);
           usernameRef.current = uname;
-          void ensureMlsDevice().catch(error => appendMessage({
+          void ensureSession().catch(error => appendMessage({
             kind: 'error', sender: 'encryption',
             body: `Encrypted chat keys are unavailable: ${error instanceof Error ? error.message : 'local key storage failed'}`,
             own: false, persistence: 'failed',
@@ -865,15 +765,45 @@ export function useChatSocket(): ChatSocketAPI {
 
       case 'call_signal': {
         const current = callRef.current;
-        if (current && frame.call_id === current.id && frame.signal_id && frame.from && frame.signal_type) {
-          setCallSignals((prev) => [...prev, {
-            id: frame.signal_id!,
-            callId: frame.call_id!,
-            from: frame.from!,
-            signalType: frame.signal_type!,
-            description: frame.description,
-            candidate: frame.candidate,
-          }]);
+        if (current && frame.call_id === current.id && frame.signal_id && frame.from && frame.signal_type === 'sealed' && frame.sealed) {
+          const { call_id: callId, signal_id: signalId, from, sealed } = frame;
+          // Offers/answers carry the DTLS fingerprint. They are only accepted if they
+          // decrypt under the verified conversation key, so the server cannot swap them.
+          callSignalQueue.current = callSignalQueue.current.then(async () => {
+            const bytes = decodeMlsMessage(sealed);
+            if (!bytes) throw new Error('call signal is not an encrypted envelope');
+            const session = await ensureSession();
+            const inner = JSON.parse(await session.decryptDirect(current.peer, bytes)) as {
+              call?: string; call_id?: string; signal_type?: CallSignal['signalType'];
+              description?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit;
+            };
+            if (inner.call !== 'signal-v1' || inner.call_id !== callId ||
+                (inner.signal_type !== 'offer' && inner.signal_type !== 'answer' && inner.signal_type !== 'ice_candidate')) {
+              throw new Error('call signal belongs to a different call');
+            }
+            if (callRef.current?.id !== callId) return;
+            setCallSignals((prev) => [...prev, {
+              id: signalId, callId, from, signalType: inner.signal_type!,
+              description: inner.description, candidate: inner.candidate,
+            }]);
+          }).catch(error => {
+            if (callRef.current?.id !== callId) return;
+            sendFrame({ version: 1, type: 'call_end', call_id: callId });
+            setCurrentCall(null);
+            setCallSignals([]);
+            setCallError(`Call stopped: its setup could not be authenticated (${error instanceof Error ? error.message : 'decryption failed'}).`);
+          });
+        }
+        break;
+      }
+
+      case 'e2ee_notify': {
+        const session = sessionRef.current;
+        if (!session) break;
+        if (frame.event === 'mailbox') {
+          void session.drainMailbox().catch(() => undefined);
+        } else if (frame.event === 'devices' && typeof frame.account === 'string') {
+          void session.devicesChanged(frame.account).catch(() => undefined);
         }
         break;
       }
@@ -958,22 +888,30 @@ export function useChatSocket(): ChatSocketAPI {
                 ...(result.attachment ? { attachment: result.attachment } : {}),
               })).catch(() => undefined);
             }
+            const fromOwnDevice = (frame.from ?? '').toLocaleLowerCase('en-US') === (usernameRef.current ?? '').toLocaleLowerCase('en-US');
             appendMessage({
               kind: 'private', sender: frame.from ?? '?', body: result.plaintext, msgId,
               attachment: result.attachment,
-              own: false, rawType: 'msg_direct', rawPayload: raw,
+              own: fromOwnDevice, ...(fromOwnDevice && frame.to ? { target: frame.to } : {}),
+              rawType: 'msg_direct', rawPayload: raw,
               persistence: 'confirmed', status: 'dispatched',
             });
+            sessionRef.current?.scheduleBackup();
           }
         }).catch(error => {
-          const account = (frame.from ?? '').toLocaleLowerCase('en-US');
-          const pending = directPendingMessages.current.get(account) ?? [];
-          directPendingMessages.current.delete(account);
-          const failedIds = new Set(pending.map(message => message.localId));
-          if (failedIds.size) setMessages(prev => prev.map(message => failedIds.has(message.id)
-            ? { ...message, status: 'failed', persistence: 'failed', pending: false,
-                body: `${message.body}\n\nNot sent: identity verification or encrypted key setup failed` }
-            : message));
+          if (error instanceof VerificationRequiredError && msgId) {
+            // Keep the ciphertext; it is decrypted once the user verifies the sender.
+            seenMsgIds.current.delete(msgId);
+            const waiting = sealedDirectFrames.current.get(error.account) ?? [];
+            if (waiting.length < 200) waiting.push(raw);
+            sealedDirectFrames.current.set(error.account, waiting);
+            appendMessage({
+              kind: 'system', sender: 'encryption',
+              body: `${frame.from} sent an encrypted message. Verify their safety code in the Security panel to read it.`,
+              own: false, persistence: 'not_applicable',
+            });
+            return;
+          }
           appendMessage({
             kind: 'error', sender: 'encryption',
             body: `Direct message was not displayed: ${error instanceof Error ? error.message : 'decryption failed'}`,
@@ -995,7 +933,7 @@ export function useChatSocket(): ChatSocketAPI {
           pendingEncryptedHistory.current.delete(localId);
           if (serverMsgId && cachedHistory) {
             void ensureMlsDevice().then(local => local.cacheHistoryEntry({ ...cachedHistory, id: serverMsgId, msg_id: serverMsgId }))
-              .catch(() => undefined);
+              .then(() => sessionRef.current?.scheduleBackup()).catch(() => undefined);
           }
           setMessages(prev =>
             prev.map(m =>
@@ -1040,7 +978,7 @@ export function useChatSocket(): ChatSocketAPI {
           pendingEncryptedHistory.current.delete(localId);
           if (serverMsgId && cachedHistory) {
             void ensureMlsDevice().then(local => local.cacheHistoryEntry({ ...cachedHistory, id: serverMsgId, msg_id: serverMsgId }))
-              .catch(() => undefined);
+              .then(() => sessionRef.current?.scheduleBackup()).catch(() => undefined);
           }
           setMessages(prev =>
             prev.map(m =>
@@ -1480,7 +1418,8 @@ export function useChatSocket(): ChatSocketAPI {
       default:
         break;
     }
-  }, [appendMessage, ensureMlsDevice, handleDirectEncryptionFrame, handleRoomEncryptionFrame, recordFrame, sendFrame, setCurrentCall]);
+  }, [appendMessage, ensureMlsDevice, ensureSession, handleDirectEncryptionFrame, handleRoomEncryptionFrame, recordFrame, sendFrame, setCurrentCall]);
+  handleFrameRef.current = handleFrame;
 
   const startCall = useCallback((peer: string, mode: CallMode): boolean => {
     if (callRef.current || !peer.trim()) return false;
@@ -1534,14 +1473,50 @@ export function useChatSocket(): ChatSocketAPI {
   const sendCallSignal = useCallback((
     callId: string,
     signal: Omit<CallSignal, 'id' | 'callId' | 'from'>
-  ): boolean => sendFrame({
-    version: 1,
-    type: 'call_signal',
-    call_id: callId,
-    signal_type: signal.signalType,
-    ...(signal.description ? { description: signal.description } : {}),
-    ...(signal.candidate ? { candidate: signal.candidate } : {}),
-  }), [sendFrame]);
+  ): boolean => {
+    const current = callRef.current;
+    if (!current || current.id !== callId) return false;
+    const peer = current.peer;
+    callSignalQueue.current = callSignalQueue.current.then(async () => {
+      const session = await ensureSession();
+      const sealed = await session.encryptDirect(peer, JSON.stringify({
+        call: 'signal-v1', call_id: callId, signal_type: signal.signalType,
+        ...(signal.description ? { description: signal.description } : {}),
+        ...(signal.candidate ? { candidate: signal.candidate } : {}),
+      }));
+      if (callRef.current?.id !== callId) return;
+      if (!sendFrame({ version: 1, type: 'call_signal', call_id: callId, signal_type: 'sealed', sealed: encodeMlsMessage(sealed) })) {
+        throw new Error('connection is unavailable');
+      }
+    }).catch(error => {
+      if (callRef.current?.id !== callId) return;
+      sendFrame({ version: 1, type: 'call_end', call_id: callId });
+      setCurrentCall(null);
+      setCallSignals([]);
+      setCallError(`Call stopped: its setup could not be encrypted (${error instanceof Error ? error.message : 'encryption failed'}).`);
+    });
+    return true;
+  }, [ensureSession, sendFrame, setCurrentCall]);
+
+  // ── Security panel actions ────────────────────────────────────────────
+  const securityActions = useMemo(() => ({
+    describeContact: async (account: string) => { await (await ensureSession()).describeContact(account); },
+    verifyContact: async (account: string, fingerprint: string) => {
+      const session = await ensureSession();
+      await session.verifyContact(account, fingerprint);
+      // Messages that arrived before verification can be decrypted now.
+      const key = account.toLocaleLowerCase('en-US');
+      const waiting = sealedDirectFrames.current.get(key) ?? [];
+      sealedDirectFrames.current.delete(key);
+      for (const raw of waiting) handleFrameRef.current?.(raw);
+    },
+    declineVerification: (account: string) => { sessionRef.current?.declineVerification(account); },
+    linkDevice: async (recoveryKey: string) => (await ensureSession()).linkWithRecoveryKey(recoveryKey),
+    revokeDevice: async (deviceId: string, recoveryKey: string) => (await ensureSession()).revokeDevice(deviceId, recoveryKey),
+    resetIdentity: async () => (await ensureSession()).resetIdentity(),
+    confirmRecoveryKeySaved: async () => (await ensureSession()).confirmRecoveryKeySaved(),
+    backupNow: async () => (await ensureSession()).backupNow(),
+  }), [ensureSession]);
 
   const getIceServers = useCallback(async (): Promise<RTCIceServer[]> => {
     const token = authTokenRef.current;
@@ -1610,9 +1585,10 @@ export function useChatSocket(): ChatSocketAPI {
     pendingLoginRef.current = credentials;
     mlsRef.current = null;
     mlsInitRef.current = null;
-    directHandshakeSent.current.clear();
-    directLocalPackages.current.clear();
-    directPendingMessages.current.clear();
+    sessionRef.current = null;
+    sessionInitRef.current = null;
+    sealedDirectFrames.current.clear();
+    setSecurity(null);
     roomJoinPackages.current.clear();
     roomExpectedGroups.current.clear();
     roomNeedsRekey.current.clear();
@@ -1671,9 +1647,10 @@ export function useChatSocket(): ChatSocketAPI {
       usernameRef.current = null;
       mlsRef.current = null;
       mlsInitRef.current = null;
-      directHandshakeSent.current.clear();
-      directLocalPackages.current.clear();
-      directPendingMessages.current.clear();
+      sessionRef.current = null;
+      sessionInitRef.current = null;
+      sealedDirectFrames.current.clear();
+      setSecurity(null);
       attachmentSecrets.current.clear();
       attachmentWireMetadata.current.clear();
       setCurrentCall(null);
@@ -1774,56 +1751,23 @@ export function useChatSocket(): ChatSocketAPI {
       text: content,
       ...(descriptor ? { attachment: descriptor } : {}),
     };
-    const account = to.toLocaleLowerCase('en-US');
-    void ensureMlsDevice().then(async local => {
-      const groupId = local.device.groupIds().find(id => {
-        if (!id.startsWith('dm-v1:')) return false;
-        try { return (JSON.parse(id.slice('dm-v1:'.length)) as Array<{ account: string }>).some(member => member.account === account); }
-        catch { return false; }
-      });
-      if (groupId) {
-        const encrypted = await local.device.encrypt(groupId, JSON.stringify(encryptedPayload));
-        await local.persist();
-        const corrId = makeId();
-        pendingAcks.current.set(corrId, localId);
-        setMessages(prev => prev.map(item => item.id === localId ? { ...item, correlationId: corrId } : item));
-        if (!sendFrame({ version: 1, type: 'msg_direct_req', id: corrId, to, content: encodeMlsMessage(encrypted),
-          ...(serverAttachment ? { attachment: serverAttachment } : {}) })) {
-          pendingAcks.current.delete(corrId);
-          pendingEncryptedHistory.current.delete(localId);
-          fail('connection is unavailable');
-        }
-        return;
-      }
-      const queue = directPendingMessages.current.get(account) ?? [];
-      queue.push({
-        localId, content,
-        ...(serverAttachment ? { wireAttachment: serverAttachment } : {}),
-        ...(attachment ? { displayAttachment: attachment } : {}),
-        ...(descriptor ? { attachmentSecret: descriptor } : {}),
-      });
-      directPendingMessages.current.set(account, queue);
-      if (!directHandshakeSent.current.has(account)) {
-        const packageContext = `dm:${account}\u0000*`;
-        const ownPackage = local.device.getPendingKeyPackage(packageContext) ?? await local.device.createKeyPackage(packageContext);
-        directLocalPackages.current.set(`${account}\u0000*`, ownPackage);
-        await local.persist();
-        directHandshakeSent.current.add(account);
-        const sent = sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to,
-          content: encodeMlsControl({ version: 1, type: 'key_package',
-            device_id: local.device.identity.deviceId,
-            fingerprint: local.device.localFingerprint,
-            package: encodePackage(ownPackage) }) });
-        if (!sent) {
-          directHandshakeSent.current.delete(account);
-          directLocalPackages.current.delete(`${account}\u0000*`);
-        }
+    void ensureSession().then(async session => {
+      // Waits here (message shown as pending) if the user still has to verify the recipient.
+      const encrypted = await session.encryptDirect(to, JSON.stringify(encryptedPayload));
+      const corrId = makeId();
+      pendingAcks.current.set(corrId, localId);
+      setMessages(prev => prev.map(item => item.id === localId ? { ...item, correlationId: corrId } : item));
+      if (!sendFrame({ version: 1, type: 'msg_direct_req', id: corrId, to, content: encodeMlsMessage(encrypted),
+        ...(serverAttachment ? { attachment: serverAttachment } : {}) })) {
+        pendingAcks.current.delete(corrId);
+        pendingEncryptedHistory.current.delete(localId);
+        fail('connection is unavailable');
       }
     }).catch(error => {
       pendingEncryptedHistory.current.delete(localId);
       fail(error instanceof Error ? error.message : 'encryption setup failed');
     });
-  }, [appendMessage, ensureMlsDevice, sendFrame]);
+  }, [appendMessage, ensureSession, sendFrame]);
 
   // ── Room operations ───────────────────────────────────────────────────
   const createRoom = useCallback((room: string) => {
@@ -2068,6 +2012,8 @@ export function useChatSocket(): ChatSocketAPI {
   return {
     status,
     username,
+    security,
+    securityActions,
     call,
     callSignals,
     callError,
