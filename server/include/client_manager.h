@@ -40,6 +40,9 @@ class Logger;
 
 class ClientManager {
 public:
+    // An authenticated account may be signed in from several devices at once.
+    static constexpr size_t MAX_DEVICES_PER_ACCOUNT = 8;
+
     explicit ClientManager(Logger* logger = nullptr);
     ~ClientManager() = default;
 
@@ -87,6 +90,12 @@ public:
 
     // Thread-safe lookup of an active client by username (case-insensitive)
     bool getClientByUsername(const std::string& username, ClientInfo& outInfo) const;
+
+    // Thread-safe lookup of every active connection (device) signed in as a username.
+    std::vector<ClientInfo> getClientsByUsername(const std::string& username) const;
+
+    // Number of registered connections (pending or active) for a username.
+    size_t countClientsByUsername(const std::string& username) const;
 
     // Thread-safe message broadcasting to all connected clients except senderSocket.
     // Snapshots recipients under the mutex and executes network send() calls outside the lock.

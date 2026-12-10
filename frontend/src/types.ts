@@ -145,4 +145,4 @@ export type ChatContext =
   | { type: 'dm'; peer: string };
 
 /* ── Navigation views ────────────────────────────────────────────── */
-export type NavView = 'chats' | 'people' | 'rooms' | 'history' | 'lab';
+export type NavView = 'chats' | 'people' | 'rooms' | 'history' | 'security' | 'lab';

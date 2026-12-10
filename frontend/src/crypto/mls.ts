@@ -180,6 +180,14 @@ function decodeKeyPackageMessage(bytes: Uint8Array): KeyPackage {
   return decoded.keyPackage;
 }
 
+/** Reads the group ID an MLS application or handshake message is addressed to. */
+export function peekMlsGroupId(encodedMessage: Uint8Array): string | undefined {
+  const decoded = decodeMlsMessage(encodedMessage);
+  if (decoded.wireformat === wireformats.mls_private_message) return decoder.decode(decoded.privateMessage.groupId);
+  if (decoded.wireformat === wireformats.mls_public_message) return decoder.decode(decoded.publicMessage.content.groupId);
+  return undefined;
+}
+
 export class MlsCryptoDevice {
   readonly identity: MlsDeviceIdentity;
   readonly localFingerprint: string;
@@ -347,6 +355,91 @@ export class MlsCryptoDevice {
       throw new Error('MLS key package fingerprint did not match the verified value');
     }
     this.pins.set(identityKey(expected), inspected.fingerprint);
+  }
+
+  /**
+   * Trusts a device because a verified account identity key signed it into
+   * the account's device list. The caller must have checked that signature.
+   */
+  pinDevice(identity: MlsDeviceIdentity, verifiedFingerprint: string): void {
+    if (!/^[0-9a-f]{64}$/.test(verifiedFingerprint)) throw new Error('Device fingerprint must be a SHA-256 value');
+    const key = identityKey(identity);
+    if (key === identityKey(this.identity)) return;
+    this.pins.set(key, verifiedFingerprint);
+  }
+
+  /** Stops trusting a device, for example after its account revoked it. */
+  unpinDevice(identity: MlsDeviceIdentity): void {
+    const key = identityKey(identity);
+    if (key !== identityKey(this.identity)) this.pins.delete(key);
+  }
+
+  pinnedDevices(account: string): MlsDeviceDescription[] {
+    const found: MlsDeviceDescription[] = [];
+    for (const [key, pinned] of this.pins) {
+      const [pinnedAccount, deviceId] = key.split('\u0000');
+      if (pinnedAccount === account) found.push({ account: pinnedAccount, deviceId, fingerprint: pinned });
+    }
+    return found;
+  }
+
+  /** One-use key packages that are still waiting to be used, for a context label. */
+  listPendingKeyPackages(context: string): Uint8Array[] {
+    return Array.from(this.pendingKeyPackages.values())
+      .filter(value => value.context === context)
+      .map(value => encodeMlsMessage({ keyPackage: value.publicPackage, wireformat: wireformats.mls_key_package, version: protocolVersions.mls10 }));
+  }
+
+  /**
+   * Creates a group and adds every listed device in one commit. The single
+   * Welcome that comes back lets each of those devices join.
+   */
+  async createGroupWithMembers(groupId: string, encodedKeyPackages: Uint8Array[]): Promise<Uint8Array> {
+    await this.createGroup(groupId);
+    try {
+      const state = this.requireGroup(groupId);
+      const proposals = [];
+      for (const encoded of encodedKeyPackages) {
+        proposals.push(await processKeyPackage({ context: this.context, state, keyPackage: decodeKeyPackageMessage(encoded) }));
+      }
+      const committed = await createCommit({ context: this.context, state, extraProposals: proposals, ratchetTreeExtension: true });
+      this.groups.set(groupId, committed.newState);
+      committed.consumed.forEach(zeroOutUint8Array);
+      if (!committed.welcome) throw new Error('MLS did not create a Welcome for the added devices');
+      return encodeMlsMessage(committed.welcome);
+    } catch (error) {
+      this.groups.delete(groupId);
+      throw error;
+    }
+  }
+
+  /**
+   * Joins a group from a Welcome without being told which local key package
+   * it was made for: one-use packages are tried first, then the long-lived one.
+   */
+  async acceptWelcomeWithAnyKeyPackage(groupId: string, encodedWelcome: Uint8Array): Promise<void> {
+    if (this.groups.has(groupId)) throw new Error('MLS group already exists on this device');
+    const decoded = decodeMlsMessage(encodedWelcome);
+    if (decoded.wireformat !== wireformats.mls_welcome) throw new Error('Expected an MLS Welcome');
+    const candidates: Array<{ id?: string; publicPackage: KeyPackage; privatePackage: PrivateKeyPackage }> = [
+      ...Array.from(this.pendingKeyPackages.entries(), ([id, value]) => ({ id, publicPackage: value.publicPackage, privatePackage: value.privatePackage })),
+      { publicPackage: this.publicKeyPackage, privatePackage: this.privateKeyPackage },
+    ];
+    let lastError: unknown = new Error('No local key package matches this MLS Welcome');
+    for (const candidate of candidates) {
+      let state: ClientState;
+      try {
+        state = await joinGroup({ context: this.context, welcome: decoded.welcome, keyPackage: candidate.publicPackage, privateKeys: candidate.privatePackage });
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
+      if (decoder.decode(state.groupContext.groupId) !== groupId) throw new Error('MLS Welcome is for a different group than announced');
+      this.groups.set(groupId, state);
+      if (candidate.id) this.pendingKeyPackages.delete(candidate.id);
+      return;
+    }
+    throw lastError instanceof Error ? lastError : new Error('MLS Welcome could not be processed');
   }
 
   async createGroup(groupId: string, ownPackageMessage?: Uint8Array): Promise<void> {

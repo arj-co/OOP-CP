@@ -72,10 +72,19 @@ RegistrationResult ClientManager::registerClient(SOCKET socket, const std::strin
     }
 
     // 3. Case-insensitive duplicate username check
+    //    An authenticated account (userId != 0) may hold several connections,
+    //    one per device; guests and mismatched identities stay unique.
+    size_t sameAccount = 0;
     for (const auto& client : m_clients) {
         if (equalsIgnoreCase(client.username, username)) {
-            return RegistrationResult::DUPLICATE_USERNAME;
+            if (userId == 0 || client.userId != userId) {
+                return RegistrationResult::DUPLICATE_USERNAME;
+            }
+            ++sameAccount;
         }
+    }
+    if (sameAccount >= MAX_DEVICES_PER_ACCOUNT) {
+        return RegistrationResult::DUPLICATE_USERNAME;
     }
 
     // 4. Atomically insert client
@@ -205,9 +214,12 @@ std::vector<std::string> ClientManager::getOnlineUsernames() const {
     std::vector<std::string> usernames;
     usernames.reserve(m_clients.size());
     for (const auto& client : m_clients) {
-        if (client.isActive) {
-            usernames.push_back(client.username);
+        if (!client.isActive) continue;
+        bool listed = false;
+        for (const auto& name : usernames) {
+            if (equalsIgnoreCase(name, client.username)) { listed = true; break; }
         }
+        if (!listed) usernames.push_back(client.username);
     }
     return usernames;
 }
@@ -221,6 +233,26 @@ bool ClientManager::getClientByUsername(const std::string& username, ClientInfo&
         }
     }
     return false;
+}
+
+std::vector<ClientInfo> ClientManager::getClientsByUsername(const std::string& username) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<ClientInfo> matches;
+    for (const auto& client : m_clients) {
+        if (client.isActive && equalsIgnoreCase(client.username, username)) {
+            matches.push_back(client);
+        }
+    }
+    return matches;
+}
+
+size_t ClientManager::countClientsByUsername(const std::string& username) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    size_t count = 0;
+    for (const auto& client : m_clients) {
+        if (equalsIgnoreCase(client.username, username)) ++count;
+    }
+    return count;
 }
 
 void ClientManager::broadcastMessage(const std::string& message, SOCKET senderSocket) {
