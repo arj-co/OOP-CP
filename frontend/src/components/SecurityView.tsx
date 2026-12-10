@@ -52,7 +52,7 @@ export function VerifyContactDialog({ security, actions }: Props & { security: S
   if (!account) return null;
   const changed = contact?.state === 'changed';
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="verify-title">
+    <div className="modal-overlay modal-overlay--top" role="dialog" aria-modal="true" aria-labelledby="verify-title">
       <div className="modal-card verify-dialog">
         <h2 id="verify-title">{changed ? `${account}'s security key changed` : `Verify ${account}`}</h2>
         <p className="security-text">
