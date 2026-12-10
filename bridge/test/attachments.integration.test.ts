@@ -269,17 +269,16 @@ async function run(): Promise<void> {
     // 3. Private DM JPEG attachment (Charlie must be 403 Forbidden)
     const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
     const dmUpload = await httpsMultipartUpload(BRIDGE_PORT, tokenA, {
-      conversation_type: 'direct',
-      target_user: 'BobE2E',
+      conversation_type: 'direct', target_user: 'BobE2E', encrypted: 'true',
     }, {
-      filename: 'camera_selfie.jpg',
-      mimeType: 'image/jpeg',
+      filename: 'encrypted.bin',
+      mimeType: 'application/octet-stream',
       content: jpgBytes,
     });
     assert.strictEqual(dmUpload.status, 201);
     const dmAtt = dmUpload.body;
 
-    alice.send({ version: 1, type: 'msg_direct_req', id: 'dm-1', to: 'BobE2E', content: '', attachment: dmAtt });
+    alice.send({ version: 1, type: 'msg_direct_req', id: 'dm-1', to: 'BobE2E', content: 'MLS1:ZmlsZQ==', attachment: dmAtt });
     await alice.waitForMessage((m) => m.type === 'msg_direct_ack' && m.id === 'dm-1');
     const bobDm = await bob.waitForMessage((m) => m.type === 'msg_direct' && m.from === 'AliceE2E');
     assert.strictEqual((bobDm.attachment as Record<string, unknown>).attachment_id, dmAtt.attachment_id);
@@ -289,6 +288,29 @@ async function run(): Promise<void> {
     const charlieDmDl = await httpsDownload(BRIDGE_PORT, dmAtt.attachment_id as string, tokenC);
     assert.strictEqual(charlieDmDl.status, 403, 'Charlie must not access Alice->Bob DM attachment');
 
+    // 3b. Encrypted attachment upload exposes only a generic ciphertext record.
+    const opaqueCiphertext = Buffer.from([0x4d, 0x5a, 0x8f, 0x10, 0x44, 0xa1, 0x02, 0x7c, 0x91]);
+    const encryptedDmUpload = await httpsMultipartUpload(BRIDGE_PORT, tokenA, {
+      conversation_type: 'direct', target_user: 'BobE2E', encrypted: 'true',
+    }, {
+      filename: 'private-family-video.mp4', mimeType: 'application/octet-stream', content: opaqueCiphertext,
+    });
+    assert.strictEqual(encryptedDmUpload.status, 201);
+    assert.strictEqual(encryptedDmUpload.body.filename, 'encrypted.bin');
+    assert.strictEqual(encryptedDmUpload.body.mime_type, 'application/octet-stream');
+    assert.strictEqual(encryptedDmUpload.body.category, 'other');
+    alice.send({ version: 1, type: 'msg_direct_req', id: 'dm-encrypted-attachment', to: 'BobE2E',
+      content: 'MLS1:opaque-ciphertext', attachment: encryptedDmUpload.body });
+    await alice.waitForMessage((m) => m.type === 'msg_direct_ack' && m.id === 'dm-encrypted-attachment');
+    const bobEncryptedDm = await bob.waitForMessage((m) => m.type === 'msg_direct' && m.msg_id !== bobDm.msg_id &&
+      (m.attachment as Record<string, unknown> | undefined)?.attachment_id === encryptedDmUpload.body.attachment_id);
+    assert.strictEqual(bobEncryptedDm.content, 'MLS1:opaque-ciphertext');
+    const encryptedBobDownload = await httpsDownload(BRIDGE_PORT, encryptedDmUpload.body.attachment_id as string, tokenB);
+    assert.strictEqual(encryptedBobDownload.status, 200);
+    assert.deepStrictEqual(encryptedBobDownload.body, opaqueCiphertext);
+    const encryptedCharlieDownload = await httpsDownload(BRIDGE_PORT, encryptedDmUpload.body.attachment_id as string, tokenC);
+    assert.strictEqual(encryptedCharlieDownload.status, 403);
+
     // 4. Room MP4 video + PDF attachment (Charlie not in room -> 403)
     alice.send({ version: 1, type: 'room_create_req', id: 'rc-1', room: 'media-room' });
     await alice.waitForMessage((m) => m.type === 'room_create_resp');
@@ -297,17 +319,16 @@ async function run(): Promise<void> {
 
     const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
     const roomUpload = await httpsMultipartUpload(BRIDGE_PORT, tokenA, {
-      conversation_type: 'room',
-      room_name: 'media-room',
+      conversation_type: 'room', room_name: 'media-room', encrypted: 'true',
     }, {
-      filename: 'clip.mp4',
-      mimeType: 'video/mp4',
+      filename: 'encrypted.bin',
+      mimeType: 'application/octet-stream',
       content: mp4Bytes,
     });
     assert.strictEqual(roomUpload.status, 201);
     const roomAtt = roomUpload.body;
 
-    alice.send({ version: 1, type: 'room_msg_req', id: 'rm-1', room: 'media-room', content: 'Demo video', attachment: roomAtt });
+    alice.send({ version: 1, type: 'room_msg_req', id: 'rm-1', room: 'media-room', content: 'MLS1:ZmlsZQ==', attachment: roomAtt });
     await alice.waitForMessage((m) => m.type === 'room_msg_ack' && m.id === 'rm-1');
     await bob.waitForMessage((m) => m.type === 'room_msg' && m.room === 'media-room');
 

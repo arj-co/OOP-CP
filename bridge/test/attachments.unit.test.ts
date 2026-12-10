@@ -152,15 +152,30 @@ async function runTests(): Promise<void> {
     const dmReq = createMultipartRequest('----TestBoundary2', {
       conversation_type: 'direct',
       target_user: 'bob',
+      encrypted: 'true',
     }, {
-      filename: 'secret.pdf',
-      mimeType: 'application/pdf',
+      filename: 'encrypted.bin',
+      mimeType: 'application/octet-stream',
       content: pdfBytes,
     });
     const dmRes = createMockResponse();
     await svc.handleUpload(dmReq, dmRes as unknown as ServerResponse, aliceId!);
     assert.strictEqual(dmRes.statusCode, 201);
     const dmMeta = JSON.parse(dmRes.getBodyText());
+
+    const plaintextDmReq = createMultipartRequest('----TestBoundary2a', {
+      conversation_type: 'direct', target_user: 'bob',
+    }, { filename: 'private.pdf', mimeType: 'application/pdf', content: pdfBytes });
+    const plaintextDmRes = createMockResponse();
+    await svc.handleUpload(plaintextDmReq, plaintextDmRes as unknown as ServerResponse, aliceId!);
+    assert.strictEqual(plaintextDmRes.statusCode, 400, 'Plaintext DM attachment must be rejected');
+
+    const plaintextRoomReq = createMultipartRequest('----TestBoundary2ar', {
+      conversation_type: 'room', room_name: 'private-room',
+    }, { filename: 'private.mp4', mimeType: 'video/mp4', content: pdfBytes });
+    const plaintextRoomRes = createMockResponse();
+    await svc.handleUpload(plaintextRoomReq, plaintextRoomRes as unknown as ServerResponse, aliceId!);
+    assert.strictEqual(plaintextRoomRes.statusCode, 400, 'Plaintext room attachment must be rejected');
 
     const bobId = auth.verifyBearerHeader(`Bearer ${bobToken}`)!;
     const charlieId = auth.verifyBearerHeader(`Bearer ${charlieToken}`)!;
@@ -185,6 +200,45 @@ async function runTests(): Promise<void> {
     );
     assert.strictEqual(dlBob.statusCode, 200, 'Recipient must be able to download DM attachment');
     assert.strictEqual(dlBob.headers['x-content-type-options'], 'nosniff');
+
+    // 3b. Encrypted private upload stores opaque bytes and generic metadata only.
+    const cipherBytes = Buffer.from('MZ ciphertext; original name and MIME type must stay private', 'ascii');
+    const encryptedReq = createMultipartRequest('----TestBoundary2b', {
+      conversation_type: 'direct',
+      target_user: 'bob',
+      encrypted: 'true',
+    }, {
+      filename: 'private-video-secret-name.mp4',
+      mimeType: 'application/octet-stream',
+      content: cipherBytes,
+    });
+    const encryptedRes = createMockResponse();
+    await svc.handleUpload(encryptedReq, encryptedRes as unknown as ServerResponse, aliceId!);
+    assert.strictEqual(encryptedRes.statusCode, 201, `Encrypted upload should accept opaque bytes: ${encryptedRes.getBodyText()}`);
+    const encryptedMeta = JSON.parse(encryptedRes.getBodyText());
+    assert.strictEqual(encryptedMeta.filename, 'encrypted.bin', 'Original filename must not reach server metadata');
+    assert.strictEqual(encryptedMeta.mime_type, 'application/octet-stream');
+    assert.strictEqual(encryptedMeta.category, 'other');
+    assert.strictEqual(encryptedMeta.size_bytes, cipherBytes.length);
+
+    const encryptedDownload = createMockResponse();
+    await svc.handleDownload(
+      new Readable({ read() {} }) as unknown as IncomingMessage,
+      encryptedDownload as unknown as ServerResponse,
+      bobId,
+      encryptedMeta.attachment_id,
+      false,
+    );
+    assert.strictEqual(encryptedDownload.statusCode, 200);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepStrictEqual(encryptedDownload.getBodyBuffer(), cipherBytes, 'The server must return only the uploaded ciphertext bytes');
+
+    const publicEncryptedReq = createMultipartRequest('----TestBoundary2c', {
+      conversation_type: 'public', encrypted: 'true',
+    }, { filename: 'encrypted.bin', mimeType: 'application/octet-stream', content: cipherBytes });
+    const publicEncryptedRes = createMockResponse();
+    await svc.handleUpload(publicEncryptedReq, publicEncryptedRes as unknown as ServerResponse, aliceId!);
+    assert.strictEqual(publicEncryptedRes.statusCode, 400, 'Encrypted upload without a private scope must be rejected');
 
     // 4. Reject oversized file (> 1 MiB configured limit)
     const bigBytes = Buffer.alloc(1024 * 1024 + 512, 0x41);

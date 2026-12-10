@@ -270,19 +270,22 @@ async function runTests() {
 
     // Test 5: Direct Private Messaging and Privacy Isolation
     console.log('\n--- Test 5: Direct Private Messaging & Isolation ---');
+    bob2.send({ version: 1, type: 'msg_direct_req', id: 'dm-plaintext', to: 'Alice', content: 'plaintext must be rejected' });
+    const plaintextDmError = await bob2.waitForMessage((m) => m.type === 'error' && m.id === 'dm-plaintext');
+    assert(plaintextDmError.code === 'ERR_E2EE_REQUIRED', 'Bridge rejects plaintext direct messages');
     bob2.send({
       version: 1,
       type: 'msg_direct_req',
       id: 'dm-1',
       to: 'Alice',
-      content: 'Secret message for Alice only',
+      content: 'MLS1:U2VjcmV0IG1lc3NhZ2UgZm9yIEFsaWNlIG9ubHk=',
     });
 
     const bobDmAck = await bob2.waitForMessage((m) => m.type === 'msg_direct_ack' && m.id === 'dm-1');
     assert(bobDmAck.status === 'ok' && bobDmAck.to === 'Alice', 'Bob receives msg_direct_ack for Alice');
 
     const aliceDm = await alice.waitForMessage(
-      (m) => m.type === 'msg_direct' && m.from === 'Bob' && m.content === 'Secret message for Alice only'
+      (m) => m.type === 'msg_direct' && m.from === 'Bob' && m.content === 'MLS1:U2VjcmV0IG1lc3NhZ2UgZm9yIEFsaWNlIG9ubHk='
     );
     assert(aliceDm.from === 'Bob' && aliceDm.to === 'Alice', 'Alice receives direct message from Bob');
 
@@ -330,19 +333,22 @@ async function runTests() {
     assert(!!roomJoinEvent, 'Alice receives room_user_joined event for Bob');
 
     // Bob sends a message to the room
+    bob2.send({ version: 1, type: 'room_msg_req', id: 'rm-plaintext', room: 'project-chat', content: 'plaintext room message' });
+    const plaintextRoomError = await bob2.waitForMessage((m) => m.type === 'error' && m.id === 'rm-plaintext');
+    assert(plaintextRoomError.code === 'ERR_E2EE_REQUIRED', 'Bridge rejects plaintext room messages');
     bob2.send({
       version: 1,
       type: 'room_msg_req',
       id: 'rm-1',
       room: 'project-chat',
-      content: 'Hello Project Team!',
+      content: 'MLS1:SGVsbG8gUHJvamVjdCBUZWFtIQ==',
     });
 
     const bobRoomAck = await bob2.waitForMessage((m) => m.type === 'room_msg_ack' && m.id === 'rm-1');
     assert(bobRoomAck.status === 'ok', 'Bob receives room_msg_ack');
 
     const aliceRoomMsg = await alice.waitForMessage(
-      (m) => m.type === 'room_msg' && m.room === 'project-chat' && m.content === 'Hello Project Team!'
+      (m) => m.type === 'room_msg' && m.room === 'project-chat' && m.content === 'MLS1:SGVsbG8gUHJvamVjdCBUZWFtIQ=='
     );
     assert(aliceRoomMsg.from === 'Bob', 'Alice receives room_msg from Bob');
 

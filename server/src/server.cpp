@@ -590,11 +590,10 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         ack.attachment = verifiedAtt;
                         ClientManager::sendAll(clientSocket, ack.serializeWire(), registeredUsername, &m_logger);
 
-                        // Log received normal chat message as a CHAT event
+                        // Never write message bodies or attachment names into server logs.
                         std::string logText = verifiedAtt.hasId()
                             ? ("[Attachment: " + verifiedAtt.filename + "]" + (msg.content.empty() ? "" : " " + msg.content))
                             : msg.content;
-                        m_logger.chat("[" + registeredUsername + "]: " + logText);
 
                         // Broadcast chat message to all other connected clients
                         std::string legacyBroadcast = "[" + registeredUsername + "]: " + logText;
@@ -960,7 +959,7 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                             }
                         }
 
-                        m_logger.chat("[" + registeredUsername + "@" + canonRoom + "]: " + msg.content);
+                        // Room message bodies are private application data and are not logged.
                     }
                     else if (msg.type == protocol::TYPE_ROOM_LIST_REQ) {
                         std::string valErr;
@@ -1277,9 +1276,6 @@ void Server::handleClient(SOCKET clientSocket, sockaddr_in clientAddr, std::shar
                         m_logger.error("Failed to persist legacy message from " + registeredUsername + ": " + storeErr);
                         continue;
                     }
-
-                    // Log received normal chat message as a CHAT event
-                    m_logger.chat("[" + registeredUsername + "]: " + line);
 
                     // Broadcast chat message to all other connected clients
                     std::string legacyBroadcast = "[" + registeredUsername + "]: " + line;

@@ -17,6 +17,8 @@ for the C++ TCP Multi-Client Chat Application.
   implementation notes.
 - [Voice and Video Calls](VOICE_VIDEO_CALLS.md): First-release requirements,
   signaling and media flow, network setup, and implementation stages.
+- [End-to-End Encryption](END_TO_END_ENCRYPTION.md): Current security boundary,
+  proposed MLS/LiveKit design, multi-device key model, and implementation stages.
 - [README](../README.md): Current build instructions, client command reference,
   feature list, and project status.
 

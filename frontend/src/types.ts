@@ -112,6 +112,8 @@ export interface RoomMeetingCredentials {
   token: string;
   room: string;
   participantName: string;
+  mediaKey: ArrayBuffer;
+  mediaKeyEpoch: number;
 }
 
 /* ── Live call state (ephemeral; never persisted in message history) ── */

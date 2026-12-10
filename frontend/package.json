@@ -6,14 +6,18 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node ../bridge/node_modules/tsx/dist/cli.mjs tests/integration.test.ts",
+    "test": "npm run test:e2ee && npm run test:integration",
+    "test:e2ee": "node ../bridge/node_modules/tsx/dist/cli.mjs --test tests/e2ee.test.ts tests/e2ee-wire.test.ts tests/e2ee-attachments.test.ts tests/e2ee-livekit.test.ts",
+    "test:integration": "node ../bridge/node_modules/tsx/dist/cli.mjs tests/integration.test.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@noble/hashes": "2.4.0",
     "livekit-client": "^2.26.3",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "ts-mls": "2.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

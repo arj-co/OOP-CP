@@ -88,7 +88,7 @@ export class InMemoryAttachmentAuthorizer implements AttachmentAuthorizer {
 
 const CATEGORIES: AttachmentCategory[] = ['images', 'videos', 'audio', 'documents', 'other'];
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
-const MAX_MULTIPART_PARTS = 4; // file + conversation_type + target_user + room_name
+const MAX_MULTIPART_PARTS = 5; // file + scope fields + encrypted marker
 const MAX_MULTIPART_FIELD_BYTES = 16 * 1024;
 
 const BLOCKED_EXTENSIONS = new Set([
@@ -412,7 +412,37 @@ export class AttachmentService {
         return;
       }
 
-      const safeName = sanitizeFilename(parsed.filename || 'attachment');
+      const encrypted = parsed.fields.get('encrypted') === 'true';
+      const convRaw = (parsed.fields.get('conversation_type') || 'public').trim().toLowerCase();
+      const conversationType: ConversationScope =
+        convRaw === 'direct' || convRaw === 'room' ? convRaw : 'public';
+      const targetUser = (parsed.fields.get('target_user') || '').trim() || undefined;
+      const roomName = (parsed.fields.get('room_name') || '').trim() || undefined;
+
+      if (encrypted && conversationType === 'public') {
+        await cleanupTemp();
+        sendJson(res, 400, { error: 'Encrypted attachments require a private chat or room', code: 'ERR_ENCRYPTED_ATTACHMENT_SCOPE' });
+        return;
+      }
+
+      if (conversationType !== 'public' && !encrypted) {
+        await cleanupTemp();
+        sendJson(res, 400, { error: 'Direct and room attachments must be encrypted before upload', code: 'ERR_E2EE_REQUIRED' });
+        return;
+      }
+
+      if (conversationType === 'direct' && !targetUser) {
+        await cleanupTemp();
+        sendJson(res, 400, { error: 'Direct attachment requires target_user', code: 'ERR_MISSING_TARGET' });
+        return;
+      }
+      if (conversationType === 'room' && !roomName) {
+        await cleanupTemp();
+        sendJson(res, 400, { error: 'Room attachment requires room_name', code: 'ERR_MISSING_ROOM' });
+        return;
+      }
+
+      const safeName = encrypted ? 'encrypted.bin' : sanitizeFilename(parsed.filename || 'attachment');
       const ext = path.extname(safeName).toLowerCase();
       if (BLOCKED_EXTENSIONS.has(ext)) {
         await cleanupTemp();
@@ -420,8 +450,8 @@ export class AttachmentService {
         return;
       }
 
-      let resolvedMime = (parsed.partMimeType || '').split(';')[0].trim().toLowerCase();
-      if (!resolvedMime || resolvedMime === 'application/octet-stream') {
+      let resolvedMime = encrypted ? 'application/octet-stream' : (parsed.partMimeType || '').split(';')[0].trim().toLowerCase();
+      if (!encrypted && (!resolvedMime || resolvedMime === 'application/octet-stream')) {
         resolvedMime = EXT_TO_MIME[ext] || resolvedMime || 'application/octet-stream';
       }
 
@@ -432,7 +462,7 @@ export class AttachmentService {
         return;
       }
 
-      if (ext && !rule.extensions.includes(ext)) {
+      if (!encrypted && ext && !rule.extensions.includes(ext)) {
         // Allow octet-stream only for safe unknown extensions not in blocked list
         if (resolvedMime !== 'application/octet-stream') {
           await cleanupTemp();
@@ -445,40 +475,25 @@ export class AttachmentService {
       }
 
       // Read first 64 bytes for magic-byte / signature verification
-      const headerBuf = Buffer.alloc(64);
-      const fd = await fs.promises.open(tempPath, 'r');
-      let bytesRead = 0;
-      try {
-        const resRead = await fd.read(headerBuf, 0, 64, 0);
-        bytesRead = resRead.bytesRead;
-      } finally {
-        await fd.close();
-      }
+      if (!encrypted) {
+        const headerBuf = Buffer.alloc(64);
+        const fd = await fs.promises.open(tempPath, 'r');
+        let bytesRead = 0;
+        try {
+          const resRead = await fd.read(headerBuf, 0, 64, 0);
+          bytesRead = resRead.bytesRead;
+        } finally {
+          await fd.close();
+        }
 
-      if (!matchesMagicBytes(resolvedMime, headerBuf.subarray(0, bytesRead))) {
-        await cleanupTemp();
-        sendJson(res, 415, {
-          error: 'File content does not match declared file type or contains disallowed content',
-          code: 'ERR_INVALID_FILE_CONTENT',
-        });
-        return;
-      }
-
-      const convRaw = (parsed.fields.get('conversation_type') || 'public').trim().toLowerCase();
-      const conversationType: ConversationScope =
-        convRaw === 'direct' || convRaw === 'room' ? convRaw : 'public';
-      const targetUser = (parsed.fields.get('target_user') || '').trim() || undefined;
-      const roomName = (parsed.fields.get('room_name') || '').trim() || undefined;
-
-      if (conversationType === 'direct' && !targetUser) {
-        await cleanupTemp();
-        sendJson(res, 400, { error: 'Direct attachment requires target_user', code: 'ERR_MISSING_TARGET' });
-        return;
-      }
-      if (conversationType === 'room' && !roomName) {
-        await cleanupTemp();
-        sendJson(res, 400, { error: 'Room attachment requires room_name', code: 'ERR_MISSING_ROOM' });
-        return;
+        if (!matchesMagicBytes(resolvedMime, headerBuf.subarray(0, bytesRead))) {
+          await cleanupTemp();
+          sendJson(res, 415, {
+            error: 'File content does not match declared file type or contains disallowed content',
+            code: 'ERR_INVALID_FILE_CONTENT',
+          });
+          return;
+        }
       }
 
       const attachmentId = crypto.randomUUID();

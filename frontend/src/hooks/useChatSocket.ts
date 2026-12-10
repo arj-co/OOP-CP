@@ -27,10 +27,43 @@ import type {
   RoomMeetingCredentials,
 } from '../types';
 import { MAX_WIRE_FRAME_BYTES } from '../protocol';
+import { loadLocalMlsDevice, type LocalMlsDevice } from '../crypto/vault';
+import { decodeMlsControl, decodeMlsMessage, encodeMlsControl, encodeMlsMessage } from '../crypto/wire';
+import { deriveDeviceSafetyCode } from '../crypto/mls';
+import { decryptAttachment, encryptAttachment, type EncryptedAttachmentDescriptor } from '../crypto/attachments';
 
 // ── Counter for correlation IDs ────────────────────────────────────────────
 let _reqCounter = 0;
 const makeId = () => `fe-${++_reqCounter}-${Date.now()}`;
+
+interface PendingDirectMessage {
+  localId: string;
+  content: string;
+  wireAttachment?: AttachmentMetadata;
+  displayAttachment?: AttachmentMetadata;
+  attachmentSecret?: EncryptedAttachmentDescriptor;
+}
+
+interface DecryptedDirectPayload {
+  text: string;
+  attachment?: EncryptedAttachmentDescriptor;
+}
+
+function directGroupId(a: string, aDevice: string, b: string, bDevice: string): string {
+  const pair = [
+    { account: a.toLocaleLowerCase('en-US'), deviceId: aDevice },
+    { account: b.toLocaleLowerCase('en-US'), deviceId: bDevice },
+  ].sort((left, right) => `${left.account}\u0000${left.deviceId}`.localeCompare(`${right.account}\u0000${right.deviceId}`));
+  return `dm-v1:${JSON.stringify(pair)}`;
+}
+
+function decodePackage(value: string): Uint8Array {
+  return Uint8Array.from(atob(value), c => c.charCodeAt(0));
+}
+
+function encodePackage(value: Uint8Array): string {
+  return btoa(Array.from(value, byte => String.fromCharCode(byte)).join(''));
+}
 
 // ── Server message shape (union of all known server→client types) ──────────
 interface ServerFrame {
@@ -139,6 +172,7 @@ export interface ChatSocketAPI {
   sendCallSignal(callId: string, signal: Omit<CallSignal, 'id' | 'callId' | 'from'>): boolean;
   getIceServers(): Promise<RTCIceServer[]>;
   getRoomMeetingCredentials(room: string): Promise<RoomMeetingCredentials>;
+  getRoomMeetingMediaKey(room: string): Promise<{ key: Uint8Array; epoch: number }>;
   clearCallError(): void;
 
   // Messaging
@@ -228,9 +262,24 @@ export function useChatSocket(): ChatSocketAPI {
   const httpBaseUrlRef = useRef<string>('');
   const callRef = useRef<ActiveCallState | null>(null);
   const pendingLoginRef = useRef<{ username: string; password: string; mode: 'login' | 'register' } | null>(null);
+  const mlsRef = useRef<LocalMlsDevice | null>(null);
+  const mlsInitRef = useRef<Promise<LocalMlsDevice> | null>(null);
+  const directHandshakeSent = useRef(new Set<string>());
+  const directLocalPackages = useRef(new Map<string, Uint8Array>());
+  const directPendingMessages = useRef(new Map<string, PendingDirectMessage[]>());
+  const attachmentSecrets = useRef(new Map<string, EncryptedAttachmentDescriptor>());
+  const attachmentWireMetadata = useRef(new Map<string, AttachmentMetadata>());
+  const directReceiveQueue = useRef<Promise<void>>(Promise.resolve());
+  const roomReceiveQueue = useRef<Promise<void>>(Promise.resolve());
+  const roomJoinPackages = useRef(new Map<string, Uint8Array>());
+  const roomExpectedGroups = useRef(new Map<string, string>());
+  const roomNeedsRekey = useRef(new Map<string, string>());
+  const pendingRoomAdds = useRef(new Map<string, { groupId: string; joiner: { account: string; deviceId: string }; keyPackage: Uint8Array; expected: Set<string>; verified: Set<string>; committing: boolean }>());
+  const completeRoomAddRef = useRef<((key: string, local: LocalMlsDevice, room: string) => Promise<void>) | null>(null);
 
   // Map from correlation id → local message id (for ACK tracking)
   const pendingAcks = useRef(new Map<string, string>());
+  const pendingEncryptedHistory = useRef(new Map<string, HistoryEntry>());
   // Map from correlation id → request type for error routing
   const pendingReqTypes = useRef(new Map<string, string>());
 
@@ -342,6 +391,387 @@ export function useChatSocket(): ChatSocketAPI {
     return true;
   }, [appendMessage, recordFrame]);
 
+  const ensureMlsDevice = useCallback((): Promise<LocalMlsDevice> => {
+    if (mlsRef.current) return Promise.resolve(mlsRef.current);
+    if (!mlsInitRef.current) {
+      const account = usernameRef.current;
+      if (!account) return Promise.reject(new Error('Sign in before setting up encrypted chat'));
+      mlsInitRef.current = loadLocalMlsDevice(account).then(local => {
+        mlsRef.current = local;
+        return local;
+      }).catch(error => {
+        mlsInitRef.current = null;
+        throw error;
+      });
+    }
+    return mlsInitRef.current;
+  }, []);
+
+  const flushPendingDirectMessages = useCallback(async (
+    local: LocalMlsDevice,
+    account: string,
+    recipient: string,
+    groupId: string,
+  ) => {
+    const pending = directPendingMessages.current.get(account) ?? [];
+    for (const message of pending) {
+      const payload: DecryptedDirectPayload = {
+        text: message.content,
+        ...(message.attachmentSecret ? { attachment: message.attachmentSecret } : {}),
+      };
+      const encrypted = await local.device.encrypt(groupId, JSON.stringify(payload));
+      const id = makeId();
+      pendingAcks.current.set(id, message.localId);
+      const sent = sendFrame({
+        version: 1, type: 'msg_direct_req', id, to: recipient,
+        content: encodeMlsMessage(encrypted),
+        ...(message.wireAttachment ? { attachment: message.wireAttachment } : {}),
+      });
+      if (sent) {
+        await local.persist();
+        setMessages(prev => prev.map(item => item.id === message.localId
+          ? { ...item, correlationId: id, status: 'pending', persistence: 'pending', pending: true }
+          : item));
+      } else {
+        pendingAcks.current.delete(id);
+        setMessages(prev => prev.map(item => item.id === message.localId
+          ? { ...item, status: 'failed', persistence: 'failed', pending: false }
+          : item));
+      }
+    }
+    directPendingMessages.current.delete(account);
+  }, [sendFrame]);
+
+  const handleDirectEncryptionFrame = useCallback(async (frame: ServerFrame): Promise<{ handled: boolean; plaintext?: string; attachment?: AttachmentMetadata }> => {
+    const from = frame.from;
+    const content = frame.content ?? '';
+    if (!from) return { handled: false };
+    const account = from.toLocaleLowerCase('en-US');
+    const control = decodeMlsControl(content);
+    const local = await ensureMlsDevice();
+    if (control?.type === 'key_package') {
+      const packageBytes = decodePackage(control.package);
+      const remote = { account, deviceId: control.device_id };
+      const inspected = await local.device.inspectKeyPackage(packageBytes);
+      if (inspected.account !== remote.account || inspected.deviceId !== remote.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
+        throw new Error('The received MLS key package identity or fingerprint is inconsistent');
+      }
+      if (!local.device.isPinnedDevice(remote, inspected.fingerprint)) {
+        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
+        const approved = window.prompt(
+          `Verify ${from}'s device through a separate trusted channel. Both devices should show the same safety code. Compare it by voice or in person; if it differs, cancel.\n\nSafety code: ${safetyCode}\n\nRemote fingerprint: ${inspected.fingerprint}\n\nEnter the safety code only after comparing it:`,
+        );
+        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) {
+          throw new Error(`Device ${from} was not verified. No message was decrypted or sent.`);
+        }
+        await local.device.pinDeviceKeyPackage(packageBytes, remote, inspected.fingerprint);
+        await local.persist();
+      } else {
+        await local.device.pinDeviceKeyPackage(packageBytes, remote, inspected.fingerprint);
+      }
+
+      const peerKey = `${account}\u0000${remote.deviceId}`;
+      const packageContext = `dm:${peerKey}`;
+      const wildcardContext = `dm:${account}\u0000*`;
+      let localPackage = directLocalPackages.current.get(peerKey) ?? local.device.getPendingKeyPackage(packageContext);
+      if (!localPackage) {
+        localPackage = directLocalPackages.current.get(`${account}\u0000*`) ?? local.device.getPendingKeyPackage(wildcardContext);
+        if (localPackage) {
+          local.device.bindPendingKeyPackageContext(wildcardContext, packageContext);
+          directLocalPackages.current.delete(`${account}\u0000*`);
+        }
+      }
+      if (!localPackage) localPackage = await local.device.createKeyPackage(packageContext);
+      directLocalPackages.current.set(peerKey, localPackage);
+      await local.persist();
+      if (!directHandshakeSent.current.has(account)) {
+        directHandshakeSent.current.add(account);
+        const sent = sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to: from,
+          content: encodeMlsControl({ version: 1, type: 'key_package',
+            device_id: local.device.identity.deviceId,
+            fingerprint: local.device.localFingerprint,
+            package: encodePackage(localPackage) }) });
+        if (!sent) directHandshakeSent.current.delete(account);
+      }
+
+      const localKey = `${local.device.identity.account}\u0000${local.device.identity.deviceId}`;
+      const groupId = directGroupId(local.device.identity.account, local.device.identity.deviceId, account, remote.deviceId);
+      if (localKey.localeCompare(peerKey) < 0 && !local.device.hasGroup(groupId)) {
+        await local.device.createGroup(groupId, localPackage);
+        const result = await local.device.addMember(groupId, packageBytes);
+        await local.persist();
+        sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to: from,
+          content: encodeMlsControl({ version: 1, type: 'welcome', group_id: groupId,
+            inviter_device_id: local.device.identity.deviceId,
+            inviter_package: encodePackage(localPackage),
+            welcome: encodePackage(result.welcome) }) });
+        await flushPendingDirectMessages(local, account, from, groupId);
+        directLocalPackages.current.delete(peerKey);
+      }
+      return { handled: true };
+    }
+    if (control?.type === 'welcome') {
+      const inviterPackage = decodePackage(control.inviter_package);
+      const inviter = await local.device.inspectKeyPackage(inviterPackage);
+      if (inviter.account !== account || inviter.deviceId !== control.inviter_device_id ||
+          !local.device.isPinnedDevice(inviter, inviter.fingerprint)) {
+        throw new Error('The MLS Welcome inviter has not been independently verified');
+      }
+      if (!local.device.hasGroup(control.group_id)) {
+        const peerKey = `${account}\u0000${inviter.deviceId}`;
+        const ownPackage = directLocalPackages.current.get(peerKey) ?? local.device.getPendingKeyPackage(`dm:${peerKey}`);
+        if (!ownPackage) throw new Error('The one-use local MLS key package for this conversation is missing');
+        await local.device.acceptWelcome(control.group_id, decodePackage(control.welcome), ownPackage);
+        await local.persist();
+      }
+      await flushPendingDirectMessages(local, account, from, control.group_id);
+      directLocalPackages.current.delete(`${account}\u0000${control.inviter_device_id}`);
+      return { handled: true };
+    }
+    if (control) return { handled: true };
+
+    const encrypted = decodeMlsMessage(content);
+    if (!encrypted) return { handled: false };
+    const groupId = local.device.groupIds().find(id => {
+      if (!id.startsWith('dm-v1:')) return false;
+      try {
+        const members = JSON.parse(id.slice('dm-v1:'.length)) as Array<{ account: string }>;
+        return members.some(member => member.account === account);
+      } catch { return false; }
+    });
+    if (!groupId) throw new Error(`No verified MLS conversation exists for ${from}`);
+    const result = await local.device.process(groupId, encrypted);
+    await local.persist();
+    if (result.kind === 'state-update') return { handled: true };
+    let parsed: unknown;
+    try { parsed = JSON.parse(result.plaintext); } catch { throw new Error('Encrypted message has an unsupported payload'); }
+    if (!parsed || typeof parsed !== 'object' || typeof (parsed as { text?: unknown }).text !== 'string') {
+      throw new Error('Encrypted message payload is invalid');
+    }
+    const payload = parsed as DecryptedDirectPayload;
+    let displayAttachment: AttachmentMetadata | undefined;
+    if (payload.attachment !== undefined) {
+      const descriptor = payload.attachment;
+      if (descriptor.version !== 1 || typeof descriptor.key !== 'string' || typeof descriptor.iv !== 'string' ||
+          typeof descriptor.filename !== 'string' || typeof descriptor.mime_type !== 'string' ||
+          typeof descriptor.category !== 'string' || typeof descriptor.size_bytes !== 'number' ||
+          !frame.attachment?.attachment_id) {
+        throw new Error('Encrypted attachment descriptor is invalid or has no stored ciphertext');
+      }
+      await local.storeAttachmentSecret(frame.attachment.attachment_id, descriptor);
+      attachmentSecrets.current.set(frame.attachment.attachment_id, descriptor);
+      attachmentWireMetadata.current.set(frame.attachment.attachment_id, frame.attachment);
+      displayAttachment = {
+        ...frame.attachment,
+        filename: descriptor.filename,
+        mime_type: descriptor.mime_type,
+        category: descriptor.category,
+        size_bytes: descriptor.size_bytes,
+      };
+    } else if (frame.attachment?.attachment_id) {
+      throw new Error('Stored attachment has no MLS-protected decryption metadata');
+    }
+    return { handled: true, plaintext: payload.text, attachment: displayAttachment };
+  }, [ensureMlsDevice, flushPendingDirectMessages, sendFrame]);
+
+  const handleRoomEncryptionFrame = useCallback(async (frame: ServerFrame): Promise<void> => {
+    const room = frame.room;
+    const sender = frame.from;
+    const content = frame.content ?? '';
+    if (!room || !sender) throw new Error('Room encryption frame is missing its room or sender');
+    const local = await ensureMlsDevice();
+    const control = decodeMlsControl(content);
+    if (control?.type === 'room_key_package_request') {
+      if (control.room.toLocaleLowerCase('en-US') !== room.toLocaleLowerCase('en-US')) throw new Error('Room key request room does not match its transport room');
+      const joinerPackage = decodePackage(control.package);
+      const joiner = { account: sender.toLocaleLowerCase('en-US'), deviceId: control.device_id };
+      const inspected = await local.device.inspectKeyPackage(joinerPackage);
+      if (inspected.account !== joiner.account || inspected.deviceId !== joiner.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
+        throw new Error('Room join MLS key package identity or fingerprint is inconsistent');
+      }
+      if (!local.device.isPinnedDevice(joiner, inspected.fingerprint)) {
+        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
+        const approved = window.prompt(`Verify ${sender}'s device through a separate trusted channel before it joins #${room}. Compare this safety code with them out of band; cancel if it differs.\n\nSafety code: ${safetyCode}\n\nEnter the code after comparing it:`);
+        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) {
+          throw new Error(`Device ${sender} was not verified for room #${room}`);
+        }
+        await local.device.pinDeviceKeyPackage(joinerPackage, joiner, inspected.fingerprint);
+      } else {
+        await local.device.pinDeviceKeyPackage(joinerPackage, joiner, inspected.fingerprint);
+      }
+      const groupId = local.device.getActiveRoomGroup(room);
+      if (!groupId || !local.device.hasGroup(groupId)) throw new Error(`Room #${room} has no active MLS group on this device`);
+      const members = local.device.groupMemberIdentities(groupId);
+      const self = local.device.identity;
+      const leader = [...members, joiner].sort((a, b) => `${a.account}\u0000${a.deviceId}`.localeCompare(`${b.account}\u0000${b.deviceId}`))[0];
+      const encodedLocalPackage = encodePackage(local.device.exportKeyPackage());
+      const message = { version: 1 as const, type: 'room_key_package' as const, room, group_id: groupId,
+        device_id: self.deviceId, fingerprint: local.device.localFingerprint, package: encodedLocalPackage };
+      sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room, content: encodeMlsControl(message) });
+      if (`${leader.account}\u0000${leader.deviceId}` === `${self.account}\u0000${self.deviceId}`) {
+        const key = `${room.toLocaleLowerCase('en-US')}\u0000${groupId}\u0000${joiner.account}\u0000${joiner.deviceId}`;
+        const expected = new Set(members.map(member => `${member.account}\u0000${member.deviceId}`));
+        const pending = { groupId, joiner, keyPackage: joinerPackage, expected, verified: new Set<string>([`${self.account}\u0000${self.deviceId}`]), committing: false };
+        pendingRoomAdds.current.set(key, pending);
+        // A self acknowledgement is implicit. A single-member room can commit immediately.
+        await completeRoomAddRef.current?.(key, local, room);
+      }
+      // The encrypted MLS acknowledgement proves a current member processed and pinned the join request.
+      const ack = await local.device.encrypt(groupId, JSON.stringify({ e2ee_control: 'room_join_verified', room, group_id: groupId, device_id: self.deviceId }));
+      sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room, content: encodeMlsMessage(ack) });
+      await local.persist();
+      return;
+    }
+    if (control?.type === 'room_key_package') {
+      if (control.room.toLocaleLowerCase('en-US') !== room.toLocaleLowerCase('en-US')) throw new Error('Room key package room does not match its transport room');
+      const remotePackage = decodePackage(control.package);
+      const expected = { account: sender.toLocaleLowerCase('en-US'), deviceId: control.device_id };
+      const inspected = await local.device.inspectKeyPackage(remotePackage);
+      if (inspected.account !== expected.account || inspected.deviceId !== expected.deviceId || inspected.fingerprint !== control.fingerprint.toLowerCase()) {
+        throw new Error('Room participant MLS identity or fingerprint is inconsistent');
+      }
+      if (!local.device.isPinnedDevice(expected, inspected.fingerprint)) {
+        const safetyCode = await deriveDeviceSafetyCode(local.device.localFingerprint, inspected.fingerprint);
+        const approved = window.prompt(`Verify ${sender}'s device for room #${room} using another trusted channel.\n\nSafety code: ${safetyCode}\n\nEnter it after comparing it out of band:`);
+        if (!approved || approved.trim().replace(/\s+/g, '').toLowerCase() !== safetyCode.replace(/\s+/g, '').toLowerCase()) throw new Error(`Device ${sender} was not verified for room #${room}`);
+        await local.device.pinDeviceKeyPackage(remotePackage, expected, inspected.fingerprint);
+      } else {
+        await local.device.pinDeviceKeyPackage(remotePackage, expected, inspected.fingerprint);
+      }
+      const roomKey = room.toLocaleLowerCase('en-US');
+      const knownGroup = roomExpectedGroups.current.get(roomKey);
+      if (knownGroup && knownGroup !== control.group_id) throw new Error(`Room #${room} participant devices disagree about the MLS group`);
+      roomExpectedGroups.current.set(roomKey, control.group_id);
+      if (!local.device.hasGroup(control.group_id)) {
+        const ownPackage = roomJoinPackages.current.get(room.toLocaleLowerCase('en-US'));
+        if (!ownPackage) throw new Error(`The one-use local key package for room #${room} is unavailable`);
+      }
+      if (local.device.hasGroup(control.group_id)) {
+        const expectedGroup = roomExpectedGroups.current.get(roomKey);
+        const trustedRoster = expectedGroup === control.group_id && local.device.groupMemberIdentities(control.group_id).every(member =>
+          (member.account === local.device.identity.account && member.deviceId === local.device.identity.deviceId) || local.device.isKnownDevice(member),
+        );
+        if (trustedRoster) {
+          local.device.setActiveRoomGroup(room, control.group_id);
+          roomJoinPackages.current.delete(roomKey);
+          roomExpectedGroups.current.delete(roomKey);
+          appendMessage({ kind: 'system', sender: 'encryption', body: `All current participants in room #${room} have verified MLS device identities`, room, own: false });
+        }
+      }
+      await local.persist();
+      return;
+    }
+    if (control?.type === 'room_welcome') {
+      if (control.room.toLocaleLowerCase('en-US') !== room.toLocaleLowerCase('en-US') ||
+          control.target_account.toLocaleLowerCase('en-US') !== local.device.identity.account ||
+          control.target_device_id !== local.device.identity.deviceId) return;
+      const inviterPackage = decodePackage(control.inviter_package);
+      const inviter = await local.device.inspectKeyPackage(inviterPackage);
+      if (inviter.account !== sender.toLocaleLowerCase('en-US') || inviter.deviceId !== control.inviter_device_id ||
+          !local.device.isPinnedDevice(inviter, inviter.fingerprint)) throw new Error('Room MLS Welcome inviter has not been independently verified');
+      const ownPackage = roomJoinPackages.current.get(room.toLocaleLowerCase('en-US'));
+      if (!ownPackage) throw new Error(`The one-use local key package for room #${room} is unavailable`);
+      roomExpectedGroups.current.set(room.toLocaleLowerCase('en-US'), control.group_id);
+      await local.device.acceptWelcome(control.group_id, decodePackage(control.welcome), ownPackage);
+      const trustedRoster = local.device.groupMemberIdentities(control.group_id).every(member =>
+        member.account === local.device.identity.account && member.deviceId === local.device.identity.deviceId || local.device.isKnownDevice(member),
+      );
+      if (trustedRoster) {
+        local.device.setActiveRoomGroup(room, control.group_id);
+        roomJoinPackages.current.delete(room.toLocaleLowerCase('en-US'));
+        roomExpectedGroups.current.delete(room.toLocaleLowerCase('en-US'));
+        appendMessage({ kind: 'system', sender: 'encryption', body: `End-to-end encryption established for room #${room}`, room, own: false });
+      } else {
+        appendMessage({ kind: 'system', sender: 'encryption', body: `Waiting for every current participant in room #${room} to verify their device identity`, room, own: false });
+      }
+      await local.persist();
+      return;
+    }
+    if (control?.type === 'room_commit') {
+      if (control.room.toLocaleLowerCase('en-US') !== room.toLocaleLowerCase('en-US')) throw new Error('Room MLS commit room does not match its transport room');
+      if (local.device.hasGroup(control.group_id)) {
+        await local.device.process(control.group_id, decodePackage(control.commit));
+        const roomKey = room.toLocaleLowerCase('en-US');
+        if (roomNeedsRekey.current.get(roomKey) === control.group_id) {
+          local.device.setActiveRoomGroup(room, control.group_id);
+          roomNeedsRekey.current.delete(roomKey);
+        }
+        await local.persist();
+      }
+      return;
+    }
+    if (control) return;
+    const encrypted = decodeMlsMessage(content);
+    if (!encrypted) throw new Error('Unencrypted room message rejected by E2EE policy');
+    const groupId = local.device.getActiveRoomGroup(room);
+    if (!groupId && roomJoinPackages.current.has(room.toLocaleLowerCase('en-US'))) return;
+    if (!groupId || !local.device.hasGroup(groupId)) throw new Error(`No verified MLS group exists for room #${room}`);
+    const result = await local.device.process(groupId, encrypted);
+    await local.persist();
+    if (result.kind !== 'application') return;
+    let value: unknown;
+    try { value = JSON.parse(result.plaintext); } catch { throw new Error('Encrypted room message payload is invalid'); }
+    if (value && typeof value === 'object' && (value as { e2ee_control?: unknown }).e2ee_control === 'room_join_verified') {
+      const ack = value as { room?: unknown; group_id?: unknown; device_id?: unknown };
+      if (ack.room !== room || ack.group_id !== groupId || typeof ack.device_id !== 'string') throw new Error('Invalid encrypted room join acknowledgement');
+      const ackKey = `${room.toLocaleLowerCase('en-US')}\u0000${groupId}`;
+      for (const [key, pending] of pendingRoomAdds.current) {
+        if (!key.startsWith(`${ackKey}\u0000`) || !pending.expected.has(`${sender.toLocaleLowerCase('en-US')}\u0000${ack.device_id}`)) continue;
+        pending.verified.add(`${sender.toLocaleLowerCase('en-US')}\u0000${ack.device_id}`);
+        await completeRoomAddRef.current?.(key, local, room);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object' || typeof (value as { text?: unknown }).text !== 'string') throw new Error('Encrypted room message payload is invalid');
+    const payload = value as DecryptedDirectPayload;
+    let displayAttachment: AttachmentMetadata | undefined;
+    if (payload.attachment !== undefined) {
+      const descriptor = payload.attachment;
+      if (descriptor.version !== 1 || typeof descriptor.key !== 'string' || typeof descriptor.iv !== 'string' ||
+          typeof descriptor.filename !== 'string' || typeof descriptor.mime_type !== 'string' || typeof descriptor.category !== 'string' ||
+          typeof descriptor.size_bytes !== 'number' || !frame.attachment?.attachment_id) throw new Error('Encrypted room attachment descriptor is invalid');
+      await local.storeAttachmentSecret(frame.attachment.attachment_id, descriptor);
+      attachmentSecrets.current.set(frame.attachment.attachment_id, descriptor);
+      attachmentWireMetadata.current.set(frame.attachment.attachment_id, frame.attachment);
+      displayAttachment = { ...frame.attachment, filename: descriptor.filename, mime_type: descriptor.mime_type, category: descriptor.category, size_bytes: descriptor.size_bytes };
+    } else if (frame.attachment?.attachment_id) throw new Error('Stored room attachment has no MLS-protected decryption metadata');
+    appendMessage({ kind: 'room', sender, body: payload.text, room, own: false, msgId: frame.msg_id, attachment: displayAttachment, persistence: 'confirmed', status: 'dispatched' });
+    if (frame.msg_id) {
+      void local.cacheHistoryEntry({
+        id: frame.msg_id, msg_id: frame.msg_id, type: 'room', from: sender, room,
+        content: payload.text, timestamp: frame.timestamp ?? Math.floor(Date.now() / 1000),
+        ...(displayAttachment ? { attachment: displayAttachment } : {}),
+      }).catch(() => undefined);
+    }
+  }, [appendMessage, ensureMlsDevice, sendFrame]);
+
+  const completeRoomAddIfReady = useCallback(async (key: string, local: LocalMlsDevice, room: string) => {
+    const pending = pendingRoomAdds.current.get(key);
+    if (!pending || pending.committing || [...pending.expected].some(member => !pending.verified.has(member))) return;
+    pending.committing = true;
+    try {
+      const result = await local.device.addMember(pending.groupId, pending.keyPackage);
+      const ownPackage = encodePackage(local.device.exportKeyPackage());
+      const commitControl = { version: 1 as const, type: 'room_commit' as const, room, group_id: pending.groupId, commit: encodePackage(result.commit) };
+      if (!sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room, content: encodeMlsControl(commitControl) })) {
+        local.device.clearActiveRoomGroup(room);
+        throw new Error('Could not distribute the room MLS membership commit');
+      }
+      const welcomeControl = { version: 1 as const, type: 'room_welcome' as const, room, group_id: pending.groupId,
+        target_account: pending.joiner.account, target_device_id: pending.joiner.deviceId,
+        inviter_device_id: local.device.identity.deviceId, inviter_package: ownPackage, welcome: encodePackage(result.welcome) };
+      if (!sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room, content: encodeMlsControl(welcomeControl) })) {
+        throw new Error('Could not deliver the room MLS Welcome to the joining device');
+      }
+      await local.persist();
+      pendingRoomAdds.current.delete(key);
+    } catch (error) {
+      pending.committing = false;
+      throw error;
+    }
+  }, [sendFrame]);
+  completeRoomAddRef.current = completeRoomAddIfReady;
+
   // ── Handle incoming server frame ──────────────────────────────────────
   const handleFrame = useCallback((raw: string) => {
     const safeRaw = raw.replace(
@@ -379,6 +809,11 @@ export function useChatSocket(): ChatSocketAPI {
           authTokenRef.current = typeof frame.auth_token === 'string' ? frame.auth_token : null;
           setUsername(uname);
           usernameRef.current = uname;
+          void ensureMlsDevice().catch(error => appendMessage({
+            kind: 'error', sender: 'encryption',
+            body: `Encrypted chat keys are unavailable: ${error instanceof Error ? error.message : 'local key storage failed'}`,
+            own: false, persistence: 'failed',
+          }));
           appendMessage({
             kind: 'system',
             sender: 'system',
@@ -483,7 +918,7 @@ export function useChatSocket(): ChatSocketAPI {
       // ── Server accepted your public message ───────────────────────────
       // Commit-before-ACK semantics: SQLite commit succeeded!
       case 'msg_ack': {
-        const localId = corrId ? pendingAcks.current.get(corrId) : undefined;
+              const localId = corrId ? pendingAcks.current.get(corrId) : undefined;
         if (localId) {
           pendingAcks.current.delete(corrId!);
           const serverMsgId = frame.msg_id;
@@ -494,7 +929,7 @@ export function useChatSocket(): ChatSocketAPI {
                 ? {
                     ...m,
                     msgId: serverMsgId,
-                    attachment: frame.attachment ?? m.attachment,
+                    attachment: m.attachment ?? frame.attachment,
                     status: 'accepted',
                     persistence: 'confirmed',
                     pending: false,
@@ -512,18 +947,39 @@ export function useChatSocket(): ChatSocketAPI {
         const msgId = frame.msg_id;
         if (msgId && seenMsgIds.current.has(msgId)) break;
         if (msgId) seenMsgIds.current.add(msgId);
-        appendMessage({
-          kind: 'private',
-          sender: frame.from ?? '?',
-          body: frame.content ?? '',
-          msgId,
-          attachment: frame.attachment,
-          own: false,
-          rawType: 'msg_direct',
-          rawPayload: raw,
-          persistence: 'confirmed',
-          status: 'dispatched',
-        });
+        directReceiveQueue.current = directReceiveQueue.current.then(async () => handleDirectEncryptionFrame(frame)).then(result => {
+          if (!result.handled) throw new Error('Unencrypted direct message rejected by E2EE policy');
+          if (result.plaintext !== undefined) {
+            if (msgId) {
+              void ensureMlsDevice().then(local => local.cacheHistoryEntry({
+                id: msgId, msg_id: msgId, type: 'direct', from: frame.from ?? '?',
+                ...(frame.to ? { to: frame.to } : {}), content: result.plaintext!,
+                timestamp: frame.timestamp ?? Math.floor(Date.now() / 1000),
+                ...(result.attachment ? { attachment: result.attachment } : {}),
+              })).catch(() => undefined);
+            }
+            appendMessage({
+              kind: 'private', sender: frame.from ?? '?', body: result.plaintext, msgId,
+              attachment: result.attachment,
+              own: false, rawType: 'msg_direct', rawPayload: raw,
+              persistence: 'confirmed', status: 'dispatched',
+            });
+          }
+        }).catch(error => {
+          const account = (frame.from ?? '').toLocaleLowerCase('en-US');
+          const pending = directPendingMessages.current.get(account) ?? [];
+          directPendingMessages.current.delete(account);
+          const failedIds = new Set(pending.map(message => message.localId));
+          if (failedIds.size) setMessages(prev => prev.map(message => failedIds.has(message.id)
+            ? { ...message, status: 'failed', persistence: 'failed', pending: false,
+                body: `${message.body}\n\nNot sent: identity verification or encrypted key setup failed` }
+            : message));
+          appendMessage({
+            kind: 'error', sender: 'encryption',
+            body: `Direct message was not displayed: ${error instanceof Error ? error.message : 'decryption failed'}`,
+            own: false, persistence: 'failed', rawType: 'msg_direct', rawPayload: raw,
+          });
+        }).then(() => undefined);
         break;
       }
 
@@ -535,13 +991,19 @@ export function useChatSocket(): ChatSocketAPI {
           pendingAcks.current.delete(corrId!);
           const serverMsgId = frame.msg_id;
           if (serverMsgId) seenMsgIds.current.add(serverMsgId);
+          const cachedHistory = pendingEncryptedHistory.current.get(localId);
+          pendingEncryptedHistory.current.delete(localId);
+          if (serverMsgId && cachedHistory) {
+            void ensureMlsDevice().then(local => local.cacheHistoryEntry({ ...cachedHistory, id: serverMsgId, msg_id: serverMsgId }))
+              .catch(() => undefined);
+          }
           setMessages(prev =>
             prev.map(m =>
               m.id === localId
                 ? {
                     ...m,
                     msgId: serverMsgId,
-                    attachment: frame.attachment ?? m.attachment,
+                    attachment: m.attachment ?? frame.attachment,
                     status: 'dispatched',
                     persistence: 'confirmed',
                     pending: false,
@@ -559,18 +1021,10 @@ export function useChatSocket(): ChatSocketAPI {
         const msgId = frame.msg_id;
         if (msgId && seenMsgIds.current.has(msgId)) break;
         if (msgId) seenMsgIds.current.add(msgId);
-        appendMessage({
-          kind: 'room',
-          sender: frame.from ?? '?',
-          body: frame.content ?? '',
-          room: frame.room,
-          msgId,
-          attachment: frame.attachment,
-          own: false,
-          rawType: 'room_msg',
-          rawPayload: raw,
-          persistence: 'confirmed',
-          status: 'accepted',
+        roomReceiveQueue.current = roomReceiveQueue.current.then(() => handleRoomEncryptionFrame(frame)).catch(error => {
+          appendMessage({ kind: 'error', sender: 'encryption',
+            body: `Room message was blocked: ${error instanceof Error ? error.message : 'MLS processing failed'}`,
+            room: frame.room, own: false, msgId, rawType: 'room_msg', rawPayload: raw, persistence: 'failed' });
         });
         break;
       }
@@ -582,13 +1036,19 @@ export function useChatSocket(): ChatSocketAPI {
           pendingAcks.current.delete(corrId!);
           const serverMsgId = frame.msg_id;
           if (serverMsgId) seenMsgIds.current.add(serverMsgId);
+          const cachedHistory = pendingEncryptedHistory.current.get(localId);
+          pendingEncryptedHistory.current.delete(localId);
+          if (serverMsgId && cachedHistory) {
+            void ensureMlsDevice().then(local => local.cacheHistoryEntry({ ...cachedHistory, id: serverMsgId, msg_id: serverMsgId }))
+              .catch(() => undefined);
+          }
           setMessages(prev =>
             prev.map(m =>
               m.id === localId
                 ? {
                     ...m,
                     msgId: serverMsgId,
-                    attachment: frame.attachment ?? m.attachment,
+                    attachment: m.attachment ?? frame.attachment,
                     status: 'accepted',
                     persistence: 'confirmed',
                     pending: false,
@@ -703,6 +1163,17 @@ export function useChatSocket(): ChatSocketAPI {
       case 'room_create_resp': {
         if (frame.status === 'ok' && frame.room) {
           const r = frame.room;
+          void ensureMlsDevice().then(async local => {
+            const stalePrefix = `room-v1:${r.toLocaleLowerCase('en-US')}:`;
+            for (const staleGroup of local.device.groupIds()) {
+              if (staleGroup.startsWith(stalePrefix)) local.device.deleteGroup(staleGroup);
+            }
+            const groupId = `room-v1:${r.toLocaleLowerCase('en-US')}:${crypto.randomUUID()}`;
+            await local.device.createGroup(groupId);
+            local.device.setActiveRoomGroup(r, groupId);
+            await local.persist();
+          }).catch(error => appendMessage({ kind: 'error', sender: 'encryption', room: r, own: false, persistence: 'failed',
+            body: `Could not initialize encrypted room #${r}: ${error instanceof Error ? error.message : 'MLS setup failed'}` }));
           setRoomError(null);
           appendMessage({
             kind: 'system',
@@ -729,6 +1200,30 @@ export function useChatSocket(): ChatSocketAPI {
       case 'room_join_resp': {
         if (frame.status === 'ok' && frame.room) {
           const r = frame.room;
+          void ensureMlsDevice().then(async local => {
+            // A successful server rejoin means this device was absent from the live room
+            // while its MLS epoch may have advanced. Discard its stale local epoch; it must
+            // receive a fresh Welcome from the current group before sending anything.
+            const roomKey = r.toLocaleLowerCase('en-US');
+            const stalePrefix = `room-v1:${roomKey}:`;
+            for (const staleGroup of local.device.groupIds()) {
+              if (staleGroup.startsWith(stalePrefix)) local.device.deleteGroup(staleGroup);
+            }
+            roomJoinPackages.current.delete(roomKey);
+            roomExpectedGroups.current.delete(roomKey);
+            const packageContext = `room:${r.toLocaleLowerCase('en-US')}:${crypto.randomUUID()}`;
+            const joinPackage = await local.device.createKeyPackage(packageContext);
+            roomJoinPackages.current.set(r.toLocaleLowerCase('en-US'), joinPackage);
+            await local.persist();
+            const request = { version: 1 as const, type: 'room_key_package_request' as const, room: r,
+              device_id: local.device.identity.deviceId, fingerprint: local.device.localFingerprint,
+              package: encodePackage(joinPackage) };
+            if (!sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room: r, content: encodeMlsControl(request) })) {
+              roomJoinPackages.current.delete(r.toLocaleLowerCase('en-US'));
+              throw new Error('Could not send the room MLS join request');
+            }
+          }).catch(error => appendMessage({ kind: 'error', sender: 'encryption', room: r, own: false, persistence: 'failed',
+            body: `Could not start encrypted join for room #${r}: ${error instanceof Error ? error.message : 'MLS setup failed'}` }));
           setRoomError(null);
           appendMessage({
             kind: 'system',
@@ -750,6 +1245,14 @@ export function useChatSocket(): ChatSocketAPI {
       case 'room_leave_resp': {
         if (frame.status === 'ok' && frame.room) {
           const r = frame.room;
+          void ensureMlsDevice().then(async local => {
+            const groupId = local.device.getActiveRoomGroup(r);
+            if (groupId) local.device.deleteGroup(groupId);
+            else local.device.clearActiveRoomGroup(r);
+            roomJoinPackages.current.delete(r.toLocaleLowerCase('en-US'));
+            roomExpectedGroups.current.delete(r.toLocaleLowerCase('en-US'));
+            await local.persist();
+          }).catch(() => undefined);
           setRoomError(null);
           appendMessage({
             kind: 'system',
@@ -826,6 +1329,35 @@ export function useChatSocket(): ChatSocketAPI {
         if (frame.room && frame.username) {
           const r = frame.room;
           const u = frame.username;
+          roomReceiveQueue.current = roomReceiveQueue.current.then(async () => {
+            const local = await ensureMlsDevice();
+            const groupId = local.device.getActiveRoomGroup(r);
+            if (!groupId) return;
+            const members = local.device.groupMemberIdentities(groupId).filter(member => member.account === u.toLocaleLowerCase('en-US'));
+            if (members.length === 0) return;
+            const remaining = local.device.groupMemberIdentities(groupId).filter(member => member.account !== u.toLocaleLowerCase('en-US'));
+            local.device.clearActiveRoomGroup(r);
+            const roomKey = r.toLocaleLowerCase('en-US');
+            roomNeedsRekey.current.set(roomKey, groupId);
+            await local.persist();
+            const self = local.device.identity;
+            const leader = [...remaining].sort((a, b) => `${a.account}\u0000${a.deviceId}`.localeCompare(`${b.account}\u0000${b.deviceId}`))[0];
+            if (leader && leader.account === self.account && leader.deviceId === self.deviceId) {
+              for (const member of members) {
+                const commit = await local.device.removeMember(groupId, member);
+                if (!sendFrame({ version: 1, type: 'room_msg_req', id: makeId(), room: r,
+                  content: encodeMlsControl({ version: 1, type: 'room_commit', room: r, group_id: groupId, commit: encodePackage(commit) }) })) {
+                  throw new Error('Could not distribute the MLS membership-removal commit');
+                }
+              }
+              local.device.setActiveRoomGroup(r, groupId);
+              roomNeedsRekey.current.delete(roomKey);
+              await local.persist();
+            }
+          }).catch(error => {
+            appendMessage({ kind: 'error', sender: 'encryption', room: r, own: false, persistence: 'failed',
+              body: `Room #${r} membership could not be updated securely: ${error instanceof Error ? error.message : 'MLS removal failed'}` });
+          });
           appendMessage({
             kind: 'system',
             sender: 'system',
@@ -857,7 +1389,37 @@ export function useChatSocket(): ChatSocketAPI {
       // ── History response ──────────────────────────────────────────────
       case 'history_resp': {
         if (frame.status === 'ok') {
-          setHistoryEntries(frame.messages ?? []);
+          const entries = frame.messages ?? [];
+          const normalized = entries.map(entry => {
+            if (entry.type !== 'direct' && entry.type !== 'room') return entry;
+            if (entry.content.startsWith('MLSCTL1:')) return { ...entry, content: '[Encrypted conversation setup record]' };
+            if (entry.content.startsWith('MLS1:')) return { ...entry, content: '[Encrypted history: this device cannot yet restore this MLS epoch]' };
+            return { ...entry, content: `[Pre-E2EE history] ${entry.content}` };
+          });
+          void ensureMlsDevice().then(async local => {
+            const cachedMessages = await local.getCachedHistory(normalized.map(entry => entry.msg_id));
+            const withCachedText = normalized.map(entry => {
+              const cached = cachedMessages.get(entry.msg_id);
+              return cached ? { ...entry, content: cached.content, from: cached.from, to: cached.to, room: cached.room, timestamp: cached.timestamp } : entry;
+            });
+            const restored = await Promise.all(withCachedText.map(async entry => {
+              const id = entry.attachment?.attachment_id;
+              if (!id) return entry;
+              const descriptor = await local.getAttachmentSecret(id);
+              if (!descriptor) return entry;
+              attachmentSecrets.current.set(id, descriptor);
+              attachmentWireMetadata.current.set(id, entry.attachment!);
+              return {
+                ...entry,
+                attachment: {
+                  ...entry.attachment!, filename: descriptor.filename,
+                  mime_type: descriptor.mime_type, category: descriptor.category,
+                  size_bytes: descriptor.size_bytes,
+                },
+              };
+            }));
+            setHistoryEntries(restored);
+          }).catch(() => setHistoryEntries(normalized));
           setHistoryHasMore(Boolean(frame.has_more));
           setHistoryCount(frame.count ?? frame.messages?.length ?? 0);
           setHistoryError(null);
@@ -918,7 +1480,7 @@ export function useChatSocket(): ChatSocketAPI {
       default:
         break;
     }
-  }, [appendMessage, recordFrame, sendFrame, setCurrentCall]);
+  }, [appendMessage, ensureMlsDevice, handleDirectEncryptionFrame, handleRoomEncryptionFrame, recordFrame, sendFrame, setCurrentCall]);
 
   const startCall = useCallback((peer: string, mode: CallMode): boolean => {
     if (callRef.current || !peer.trim()) return false;
@@ -994,37 +1556,31 @@ export function useChatSocket(): ChatSocketAPI {
     return Array.isArray(body.iceServers) ? body.iceServers : [];
   }, []);
 
-  const getRoomMeetingCredentials = useCallback(async (room: string): Promise<RoomMeetingCredentials> => {
-    const token = authTokenRef.current;
-    const baseUrl = httpBaseUrlRef.current;
-    if (!token || !baseUrl) throw new Error('Sign in before joining a room meeting.');
+  const getRoomMeetingMediaKey = useCallback(async (room: string): Promise<{ key: Uint8Array; epoch: number }> => {
+    const local = await ensureMlsDevice();
+    const groupId = local.device.getActiveRoomGroup(room);
+    if (!groupId || !local.device.hasGroup(groupId)) throw new Error(`The end-to-end encrypted MLS room #${room} is not established`);
+    return local.device.deriveRoomMediaKey(groupId);
+  }, [ensureMlsDevice]);
 
+  const getRoomMeetingCredentials = useCallback(async (room: string): Promise<RoomMeetingCredentials> => {
+    const authToken = authTokenRef.current;
+    const baseUrl = httpBaseUrlRef.current;
+    if (!authToken || !baseUrl) throw new Error('Sign in before joining a meeting.');
+    const media = await getRoomMeetingMediaKey(room);
     const response = await fetch(`${baseUrl}/api/rooms/meeting-token`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
+      headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ room }),
       cache: 'no-store',
     });
-
-    const responseText = await response.text();
-    let body: Partial<RoomMeetingCredentials> & { error?: string };
-    try {
-      body = JSON.parse(responseText) as Partial<RoomMeetingCredentials> & { error?: string };
-    } catch {
-      const message = response.status === 404
-        ? 'The bridge does not have group-meeting support loaded. Restart it from the current feature branch.'
-        : `The bridge returned an invalid response (${response.status}).`;
-      throw new Error(message);
+    const body = await response.json() as Partial<RoomMeetingCredentials> & { error?: string };
+    if (!response.ok || !body.serverUrl || !body.token || !body.room || !body.participantName) {
+      throw new Error(body.error || 'Could not get authorized meeting access.');
     }
-    if (!response.ok) throw new Error(body.error || 'Could not join this room meeting.');
-    if (!body.serverUrl || !body.token || !body.room || !body.participantName) {
-      throw new Error('The bridge returned incomplete meeting details.');
-    }
-    return body as RoomMeetingCredentials;
-  }, []);
+    return { serverUrl: body.serverUrl, token: body.token, room: body.room, participantName: body.participantName,
+      mediaKey: media.key.slice().buffer as ArrayBuffer, mediaKeyEpoch: media.epoch };
+  }, [getRoomMeetingMediaKey]);
 
   const clearCallError = useCallback(() => setCallError(null), []);
 
@@ -1052,6 +1608,19 @@ export function useChatSocket(): ChatSocketAPI {
     }
 
     pendingLoginRef.current = credentials;
+    mlsRef.current = null;
+    mlsInitRef.current = null;
+    directHandshakeSent.current.clear();
+    directLocalPackages.current.clear();
+    directPendingMessages.current.clear();
+    roomJoinPackages.current.clear();
+    roomExpectedGroups.current.clear();
+    roomNeedsRekey.current.clear();
+    pendingRoomAdds.current.clear();
+    roomReceiveQueue.current = Promise.resolve();
+    directReceiveQueue.current = Promise.resolve();
+    attachmentSecrets.current.clear();
+    attachmentWireMetadata.current.clear();
     seenMsgIds.current.clear();
     pendingAcks.current.clear();
 
@@ -1100,6 +1669,13 @@ export function useChatSocket(): ChatSocketAPI {
       }
       setUsername(null);
       usernameRef.current = null;
+      mlsRef.current = null;
+      mlsInitRef.current = null;
+      directHandshakeSent.current.clear();
+      directLocalPackages.current.clear();
+      directPendingMessages.current.clear();
+      attachmentSecrets.current.clear();
+      attachmentWireMetadata.current.clear();
       setCurrentCall(null);
       setCallError(null);
       authTokenRef.current = null;
@@ -1165,10 +1741,10 @@ export function useChatSocket(): ChatSocketAPI {
 
   // ── Send private message ──────────────────────────────────────────────
   const sendPrivate = useCallback((to: string, content: string, attachment?: AttachmentMetadata) => {
-    const corrId = makeId();
-    const payload: Record<string, unknown> = { version: 1, type: 'msg_direct_req', id: corrId, to, content };
-    if (attachment) payload.attachment = attachment;
-    const rawPayload = JSON.stringify(payload);
+    const descriptor = attachment?.attachment_id ? attachmentSecrets.current.get(attachment.attachment_id) : undefined;
+    const serverAttachment = attachment?.attachment_id
+      ? attachmentWireMetadata.current.get(attachment.attachment_id)
+      : undefined;
     const localId = appendMessage({
       kind: 'private',
       sender: usernameRef.current ?? 'me',
@@ -1179,19 +1755,75 @@ export function useChatSocket(): ChatSocketAPI {
       status: 'pending',
       persistence: 'pending',
       target: to,
-      correlationId: corrId,
       rawType: 'msg_direct_req',
-      rawPayload,
     });
-    pendingAcks.current.set(corrId, localId);
-    const sent = sendFrame(payload);
-    if (!sent) {
-      pendingAcks.current.delete(corrId);
-      setMessages(prev =>
-        prev.map(m => (m.id === localId ? { ...m, status: 'failed', persistence: 'failed', pending: false } : m))
-      );
+    pendingEncryptedHistory.current.set(localId, {
+      id: localId, msg_id: '', type: 'direct', from: usernameRef.current ?? 'me', to,
+      content, timestamp: Math.floor(Date.now() / 1000),
+      ...(attachment ? { attachment } : {}),
+    });
+    const fail = (reason: string) => setMessages(prev => prev.map(item => item.id === localId
+      ? { ...item, status: 'failed', persistence: 'failed', pending: false, body: `${content}\n\nNot sent: ${reason}` }
+      : item));
+    if (attachment && (!descriptor || !serverAttachment)) {
+      pendingEncryptedHistory.current.delete(localId);
+      fail('the encrypted file key is unavailable; the message was not sent');
+      return;
     }
-  }, [appendMessage, sendFrame]);
+    const encryptedPayload: DecryptedDirectPayload = {
+      text: content,
+      ...(descriptor ? { attachment: descriptor } : {}),
+    };
+    const account = to.toLocaleLowerCase('en-US');
+    void ensureMlsDevice().then(async local => {
+      const groupId = local.device.groupIds().find(id => {
+        if (!id.startsWith('dm-v1:')) return false;
+        try { return (JSON.parse(id.slice('dm-v1:'.length)) as Array<{ account: string }>).some(member => member.account === account); }
+        catch { return false; }
+      });
+      if (groupId) {
+        const encrypted = await local.device.encrypt(groupId, JSON.stringify(encryptedPayload));
+        await local.persist();
+        const corrId = makeId();
+        pendingAcks.current.set(corrId, localId);
+        setMessages(prev => prev.map(item => item.id === localId ? { ...item, correlationId: corrId } : item));
+        if (!sendFrame({ version: 1, type: 'msg_direct_req', id: corrId, to, content: encodeMlsMessage(encrypted),
+          ...(serverAttachment ? { attachment: serverAttachment } : {}) })) {
+          pendingAcks.current.delete(corrId);
+          pendingEncryptedHistory.current.delete(localId);
+          fail('connection is unavailable');
+        }
+        return;
+      }
+      const queue = directPendingMessages.current.get(account) ?? [];
+      queue.push({
+        localId, content,
+        ...(serverAttachment ? { wireAttachment: serverAttachment } : {}),
+        ...(attachment ? { displayAttachment: attachment } : {}),
+        ...(descriptor ? { attachmentSecret: descriptor } : {}),
+      });
+      directPendingMessages.current.set(account, queue);
+      if (!directHandshakeSent.current.has(account)) {
+        const packageContext = `dm:${account}\u0000*`;
+        const ownPackage = local.device.getPendingKeyPackage(packageContext) ?? await local.device.createKeyPackage(packageContext);
+        directLocalPackages.current.set(`${account}\u0000*`, ownPackage);
+        await local.persist();
+        directHandshakeSent.current.add(account);
+        const sent = sendFrame({ version: 1, type: 'msg_direct_req', id: makeId(), to,
+          content: encodeMlsControl({ version: 1, type: 'key_package',
+            device_id: local.device.identity.deviceId,
+            fingerprint: local.device.localFingerprint,
+            package: encodePackage(ownPackage) }) });
+        if (!sent) {
+          directHandshakeSent.current.delete(account);
+          directLocalPackages.current.delete(`${account}\u0000*`);
+        }
+      }
+    }).catch(error => {
+      pendingEncryptedHistory.current.delete(localId);
+      fail(error instanceof Error ? error.message : 'encryption setup failed');
+    });
+  }, [appendMessage, ensureMlsDevice, sendFrame]);
 
   // ── Room operations ───────────────────────────────────────────────────
   const createRoom = useCallback((room: string) => {
@@ -1216,33 +1848,36 @@ export function useChatSocket(): ChatSocketAPI {
   }, [sendFrame]);
 
   const sendRoomMessage = useCallback((room: string, content: string, attachment?: AttachmentMetadata) => {
-    const corrId = makeId();
-    const payload: Record<string, unknown> = { version: 1, type: 'room_msg_req', id: corrId, room, content };
-    if (attachment) payload.attachment = attachment;
-    const rawPayload = JSON.stringify(payload);
-    const localId = appendMessage({
-      kind: 'room',
-      sender: usernameRef.current ?? 'me',
-      body: content,
-      room,
-      attachment,
-      own: true,
-      pending: true,
-      status: 'pending',
-      persistence: 'pending',
-      correlationId: corrId,
-      rawType: 'room_msg_req',
-      rawPayload,
+    const descriptor = attachment?.attachment_id ? attachmentSecrets.current.get(attachment.attachment_id) : undefined;
+    const serverAttachment = attachment?.attachment_id ? attachmentWireMetadata.current.get(attachment.attachment_id) : undefined;
+    const localId = appendMessage({ kind: 'room', sender: usernameRef.current ?? 'me', body: content, attachment, room,
+      own: true, pending: true, status: 'pending', persistence: 'pending', rawType: 'room_msg_req' });
+    pendingEncryptedHistory.current.set(localId, {
+      id: localId, msg_id: '', type: 'room', from: usernameRef.current ?? 'me', room,
+      content, timestamp: Math.floor(Date.now() / 1000), ...(attachment ? { attachment } : {}),
     });
-    pendingAcks.current.set(corrId, localId);
-    const sent = sendFrame(payload);
-    if (!sent) {
-      pendingAcks.current.delete(corrId);
-      setMessages(prev =>
-        prev.map(m => (m.id === localId ? { ...m, status: 'failed', persistence: 'failed', pending: false } : m))
-      );
-    }
-  }, [appendMessage, sendFrame]);
+    const fail = (reason: string) => setMessages(prev => prev.map(item => item.id === localId
+      ? { ...item, status: 'failed', persistence: 'failed', pending: false, body: `${content}\n\nNot sent: ${reason}` } : item));
+    if (attachment && (!descriptor || !serverAttachment)) { pendingEncryptedHistory.current.delete(localId); fail('encrypted attachment key is unavailable'); return; }
+    void ensureMlsDevice().then(async local => {
+      const groupId = local.device.getActiveRoomGroup(room);
+      if (!groupId || !local.device.hasGroup(groupId)) throw new Error(`No established MLS group for room #${room}`);
+      const encrypted = await local.device.encrypt(groupId, JSON.stringify({ text: content, ...(descriptor ? { attachment: descriptor } : {}) }));
+      await local.persist();
+      const corrId = makeId();
+      pendingAcks.current.set(corrId, localId);
+      setMessages(prev => prev.map(item => item.id === localId ? { ...item, correlationId: corrId } : item));
+      if (!sendFrame({ version: 1, type: 'room_msg_req', id: corrId, room, content: encodeMlsMessage(encrypted),
+        ...(serverAttachment ? { attachment: serverAttachment } : {}) })) {
+        pendingAcks.current.delete(corrId);
+        pendingEncryptedHistory.current.delete(localId);
+        throw new Error('connection is unavailable');
+      }
+    }).catch(error => {
+      pendingEncryptedHistory.current.delete(localId);
+      fail(error instanceof Error ? error.message : 'MLS encryption failed');
+    });
+  }, [appendMessage, ensureMlsDevice, sendFrame]);
 
   // ── Attachment HTTP Upload & Authenticated Download ─────────────────────
   const uploadAttachment = useCallback((
@@ -1251,70 +1886,71 @@ export function useChatSocket(): ChatSocketAPI {
     onProgress?: (pct: number) => void,
     signal?: AbortSignal
   ): Promise<AttachmentMetadata> => {
-    return new Promise((resolve, reject) => {
-      const token = authTokenRef.current;
-      const baseUrl = httpBaseUrlRef.current;
-      if (!token || !baseUrl) {
-        reject(new Error('You must be signed in before uploading attachments'));
+    if ((scope.conversationType === 'direct' && !scope.targetUser) || (scope.conversationType === 'room' && !scope.roomName) || scope.conversationType === 'public') {
+      return Promise.reject(new Error('Encrypted attachments require a direct recipient or an end-to-end encrypted room'));
+    }
+    const token = authTokenRef.current;
+    const baseUrl = httpBaseUrlRef.current;
+    if (!token || !baseUrl) return Promise.reject(new Error('You must be signed in before uploading attachments'));
+    if (signal?.aborted) return Promise.reject(new Error('Upload cancelled'));
+
+    return encryptAttachment(file).then(async ({ ciphertext, descriptor }) => {
+      const local = await ensureMlsDevice();
+      return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('Upload cancelled'));
         return;
       }
-
       const form = new FormData();
       form.append('conversation_type', scope.conversationType);
       if (scope.targetUser) form.append('target_user', scope.targetUser);
       if (scope.roomName) form.append('room_name', scope.roomName);
-      form.append('file', file, file.name);
+      form.append('encrypted', 'true');
+      form.append('file', ciphertext, 'encrypted.bin');
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${baseUrl}/api/attachments`, true);
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-
-      const onAbort = () => {
-        xhr.abort();
-        reject(new Error('Upload cancelled'));
+      const onAbort = () => xhr.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      xhr.upload.onprogress = event => {
+        if (event.lengthComputable) onProgress?.(Math.round((event.loaded / event.total) * 100));
       };
-      if (signal) {
-        if (signal.aborted) {
-          reject(new Error('Upload cancelled'));
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable && onProgress) {
-          onProgress(Math.round((evt.loaded / evt.total) * 100));
-        }
-      };
-
       xhr.onload = () => {
         signal?.removeEventListener('abort', onAbort);
         try {
-          const parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(parsed as unknown as AttachmentMetadata);
-          } else {
-            const errMsg = typeof parsed.error === 'string' ? parsed.error : `Upload failed (${xhr.status})`;
-            reject(new Error(errMsg));
+          const response = JSON.parse(xhr.responseText || '{}') as AttachmentMetadata & { error?: string };
+          if (xhr.status < 200 || xhr.status >= 300 || !response.attachment_id) {
+            reject(new Error(response.error || `Encrypted attachment upload failed (${xhr.status})`));
+            return;
           }
+          void local.storeAttachmentSecret(response.attachment_id, descriptor).then(() => {
+            attachmentSecrets.current.set(response.attachment_id, descriptor);
+            attachmentWireMetadata.current.set(response.attachment_id, response);
+            resolve({
+              ...response,
+              filename: descriptor.filename,
+              mime_type: descriptor.mime_type,
+              category: descriptor.category,
+              size_bytes: descriptor.size_bytes,
+            });
+          }).catch(reject);
         } catch {
-          reject(new Error(`Upload failed with status ${xhr.status}`));
+          reject(new Error(`Encrypted attachment upload failed with status ${xhr.status}`));
         }
       };
-
       xhr.onerror = () => {
         signal?.removeEventListener('abort', onAbort);
-        reject(new Error('Network error while uploading attachment'));
+        reject(new Error('Network error while uploading encrypted attachment'));
       };
-
       xhr.onabort = () => {
         signal?.removeEventListener('abort', onAbort);
         reject(new Error('Upload cancelled'));
       };
-
       xhr.send(form);
+      });
     });
-  }, []);
+  }, [ensureMlsDevice]);
 
   const fetchAttachmentUrl = useCallback(async (attachmentId: string, download = false): Promise<string> => {
     const token = authTokenRef.current;
@@ -1338,8 +1974,16 @@ export function useChatSocket(): ChatSocketAPI {
       throw new Error(msg);
     }
     const blob = await resp.blob();
-    return URL.createObjectURL(blob);
-  }, []);
+    let descriptor = attachmentSecrets.current.get(attachmentId);
+    if (!descriptor) {
+      const local = await ensureMlsDevice();
+      descriptor = await local.getAttachmentSecret(attachmentId);
+      if (descriptor) attachmentSecrets.current.set(attachmentId, descriptor);
+    }
+    if (!descriptor) throw new Error('The attachment key is unavailable on this device');
+    const plaintext = await decryptAttachment(blob, descriptor);
+    return URL.createObjectURL(plaintext);
+  }, [ensureMlsDevice]);
 
   const requestRoomList = useCallback((page = 1, limit = 50) => {
     const id = makeId();
@@ -1462,6 +2106,7 @@ export function useChatSocket(): ChatSocketAPI {
     sendCallSignal,
     getIceServers,
     getRoomMeetingCredentials,
+    getRoomMeetingMediaKey,
     clearCallError,
     sendPublic,
     sendPrivate,
