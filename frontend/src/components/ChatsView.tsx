@@ -107,7 +107,7 @@ export default function ChatsView({ api, activeContext, onContextChange, onJoinR
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               {activeContext.type === 'room'   && <IcHash size={16} />}
               {activeContext.type === 'dm'     && <IcUser size={16} />}
-              {activeContext.type === 'global' && <span>🌐</span>}
+              
               <h2>{contextTitle(activeContext)}</h2>
             </div>
             <span className="text-xs text-secondary">{contextSubtitle()}</span>

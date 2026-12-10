@@ -28,10 +28,10 @@ interface RoomsViewProps {
 }
 
 const COLORS = [
-  { bg: '#D9EEEA', color: '#247D73' },
-  { bg: '#EEE9F5', color: '#6B4E9E' },
-  { bg: '#FFF4E6', color: '#A86D22' },
-  { bg: '#E6F0FF', color: '#2451A8' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
 ];
 const roomColor = (name: string) => COLORS[name.charCodeAt(0) % COLORS.length];
 

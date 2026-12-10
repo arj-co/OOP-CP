@@ -108,7 +108,7 @@ with sync_playwright() as p:
     denied = mallory.js('''async (id) => { try { await window.__chatSocketAPI.fetchAttachmentUrl(id, true); return 'served'; } catch (e) { return String(e.message || e); } }''', meta['attachment_id'])
     assert denied != 'served', denied
     ok(f'non-member download refused ({denied[:60]})')
-    target = max(stored, key=os.path.getmtime) if False else [f for f in stored if os.path.getsize(f) < 6000][-1]
+    target = max((f for f in stored if os.path.getsize(f) < 6000), key=os.path.getmtime)  # this run's small file
     data = bytearray(open(target, 'rb').read()); data[100] ^= 0xFF; open(target, 'wb').write(data)
     broken = bob.js('''async (id) => { try { await window.__chatSocketAPI.fetchAttachmentUrl(id, true); return 'served'; } catch (e) { return String(e.message || e); } }''', meta['attachment_id'])
     assert broken != 'served', broken

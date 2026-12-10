@@ -1424,6 +1424,10 @@ export function useChatSocket(): ChatSocketAPI {
     }
   }, [appendMessage, ensureMlsDevice, ensureSession, handleDirectEncryptionFrame, handleRoomEncryptionFrame, recordFrame, sendFrame, setCurrentCall]);
   handleFrameRef.current = handleFrame;
+  if (import.meta.env.DEV) {
+    // Lets the live tests play a hostile relay: feed this browser a forged or replayed server frame.
+    (window as unknown as Record<string, unknown>).__chatInjectFrame = (raw: string) => handleFrameRef.current?.(raw);
+  }
 
   const startCall = useCallback((peer: string, mode: CallMode): boolean => {
     if (callRef.current || !peer.trim()) return false;

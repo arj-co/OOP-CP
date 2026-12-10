@@ -23,11 +23,11 @@ interface PeopleViewProps {
 const initials = (name: string) => name.slice(0, 2).toUpperCase();
 
 const AVATAR_COLORS = [
-  { bg: '#D9EEEA', color: '#247D73' },
-  { bg: '#EEE9F5', color: '#6B4E9E' },
-  { bg: '#FFF4E6', color: '#A86D22' },
-  { bg: '#E6F0FF', color: '#2451A8' },
-  { bg: '#F5E6EE', color: '#A82462' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
+  { bg: 'var(--surface-2)', color: 'var(--text-primary)' },
 ];
 const avatarColor = (name: string) => AVATAR_COLORS[name.charCodeAt(0) % AVATAR_COLORS.length];
 
@@ -117,7 +117,7 @@ export default function PeopleView({
               Your Session
             </h4>
             <div className="user-card" style={{ marginBottom: 20, cursor: 'default' }}>
-              <div className="user-card__avatar" style={{ background: '#D9EEEA', color: '#247D73' }}>
+              <div className="user-card__avatar" style={{ background: 'var(--surface-2)', color: 'var(--text-primary)' }}>
                 {initials(username)}
               </div>
               <div className="user-card__info">
