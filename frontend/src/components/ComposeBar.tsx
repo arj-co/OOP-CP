@@ -1,9 +1,11 @@
 /** ComposeBar.tsx — Bottom message input with attachment picker, camera capture, preview, and upload progress. */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ChangeEvent } from 'react';
 import type { AttachmentMetadata, ChatContext } from '../types';
-import { IcCamera, IcClose, IcFile, IcPaperclip, IcSend } from './icons';
+import { IcClose, IcFile, IcPaperclip, IcSend, IcSmile } from './icons';
 import CameraCaptureModal, { type CameraCaptureMode } from './CameraCaptureModal';
 import { formatFileSize } from '../utils/format';
+
+const QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '👏', '🔥', '🙌', '😊', '🙏', '✨', '🚀', '👀'] as const;
 
 const MAX_CLIENT_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB
 
@@ -57,6 +59,7 @@ export default function ComposeBar({
   const abortRef = useRef<AbortController | null>(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraCaptureMode>('photo');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -160,6 +163,18 @@ export default function ComposeBar({
     }
   };
 
+  const insertEmoji = (emoji: string) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    ta.value = ta.value.slice(0, start) + emoji + ta.value.slice(end);
+    const nextPos = start + emoji.length;
+    ta.setSelectionRange(nextPos, nextPos);
+    ta.focus();
+    setEmojiOpen(false);
+  };
+
   const handleKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -238,6 +253,13 @@ export default function ComposeBar({
             <button
               type="button"
               className="compose-attach-menu__item"
+              onClick={() => { setMenuOpen(false); setCameraMode('photo'); setCameraOpen(true); }}
+            >
+              Take Photo (Camera)
+            </button>
+            <button
+              type="button"
+              className="compose-attach-menu__item"
               onClick={() => { setMenuOpen(false); setCameraMode('video'); setCameraOpen(true); }}
             >
               Record Video (Camera)
@@ -252,28 +274,31 @@ export default function ComposeBar({
           </div>
         )}
 
+        {emojiOpen && (
+          <div className="compose-emoji-menu" role="menu" aria-label="Insert emoji">
+            {QUICK_EMOJIS.map((em) => (
+              <button
+                key={em}
+                type="button"
+                className="compose-emoji-btn"
+                onClick={() => insertEmoji(em)}
+              >
+                {em}
+              </button>
+            ))}
+          </div>
+        )}
+
         <button
           id="attach-btn"
           type="button"
           className="btn btn-ghost btn-icon compose-bar__tool"
-          onClick={() => setMenuOpen(v => !v)}
+          onClick={() => { setEmojiOpen(false); setMenuOpen(v => !v); }}
           disabled={disabled || uploading}
-          title="Attach image, video, audio, or file"
-          aria-label="Attach file"
+          title="Attach photo, video, camera, or file"
+          aria-label="Attach"
         >
           <IcPaperclip size={16} />
-        </button>
-
-        <button
-          id="camera-btn"
-          type="button"
-          className="btn btn-ghost btn-icon compose-bar__tool"
-          onClick={() => { setMenuOpen(false); setCameraMode('photo'); setCameraOpen(true); }}
-          disabled={disabled || uploading}
-          title="Take photo or record video with camera"
-          aria-label="Camera photo or video"
-        >
-          <IcCamera size={16} />
         </button>
 
         <input
@@ -302,6 +327,17 @@ export default function ComposeBar({
           onInput={handleInput}
           aria-label="Compose message"
         />
+        <button
+          id="emoji-btn"
+          type="button"
+          className="btn btn-ghost btn-icon compose-bar__tool"
+          onClick={() => { setMenuOpen(false); setEmojiOpen(v => !v); }}
+          disabled={disabled || uploading}
+          title="Insert emoji"
+          aria-label="Insert emoji"
+        >
+          <IcSmile size={16} />
+        </button>
         <button
           id="send-btn"
           type="button"

@@ -1,11 +1,11 @@
 /**
- * RoomsView.tsx — Room discovery, membership, and lifecycle events.
+ * RoomsView.tsx â€” Room discovery, membership, and lifecycle events.
  * Implements room listing, join, leave, member inspection, and real-time room events.
  */
 
 import { useState } from 'react';
 import type { ChatContext, RoomLifecycleEvent } from '../types';
-import { IcHash, IcPlus, IcRefresh, IcClose, IcUser, IcInfo } from './icons';
+import { IcHash, IcMenu, IcPlus, IcRefresh, IcClose, IcUser, IcInfo } from './icons';
 
 interface RoomsViewProps {
   username: string;
@@ -25,12 +25,13 @@ interface RoomsViewProps {
   onRequestRoomMembers: (room: string) => void;
   onContextChange: (ctx: ChatContext) => void;
   onViewChange: (view: 'chats') => void;
+  onOpenMobileNav?: () => void;
 }
 
 const COLORS = [
-  { bg: '#D9EEEA', color: '#247D73' },
+  { bg: '#E3EAFC', color: '#4663D8' },
   { bg: '#EEE9F5', color: '#6B4E9E' },
-  { bg: '#FFF4E6', color: '#A86D22' },
+  { bg: '#DFF5EA', color: '#22A06B' },
   { bg: '#E6F0FF', color: '#2451A8' },
 ];
 const roomColor = (name: string) => COLORS[name.charCodeAt(0) % COLORS.length];
@@ -42,7 +43,7 @@ export default function RoomsView({
   joinedRooms,
   discoveredRooms,
   roomMembers,
-  roomEvents,
+  roomEvents: _roomEvents,
   roomError,
   onClearRoomError,
   roomListPage = 1,
@@ -55,11 +56,11 @@ export default function RoomsView({
   onViewChange,
   onRequestRooms,
   onRequestRoomMembers,
+  onOpenMobileNav,
 }: RoomsViewProps) {
   const [roomInput, setRoomInput] = useState('');
   const [roomErr, setRoomErr] = useState('');
   const [selectedRoomForMembers, setSelectedRoomForMembers] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'rooms' | 'events'>('rooms');
 
   const validate = (r: string) => {
     if (!r) return 'Room name is required';
@@ -102,9 +103,19 @@ export default function RoomsView({
     <div className="workspace">
       <div className="workspace__header">
         <div className="workspace__header-left">
+          {onOpenMobileNav && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon mobile-only"
+              onClick={onOpenMobileNav}
+              aria-label="Open navigation"
+            >
+              <IcMenu size={18} />
+            </button>
+          )}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <IcHash size={18} />
-            <h2>Rooms</h2>
+            <h2>Groups</h2>
           </div>
           <span className="chip accent">{joinedRooms.length} joined / {allKnownRooms.length} active</span>
         </div>
@@ -122,26 +133,7 @@ export default function RoomsView({
       </div>
 
       <div className="workspace__body" style={{ overflowY: 'auto', padding: '20px 24px' }}>
-        {/* Navigation Tabs */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-          <div className="tab-group">
-            <button
-              className={`tab-btn ${activeTab === 'rooms' ? 'active' : ''}`}
-              onClick={() => setActiveTab('rooms')}
-            >
-              Room Directory ({allKnownRooms.length})
-            </button>
-            <button
-              className={`tab-btn ${activeTab === 'events' ? 'active' : ''}`}
-              onClick={() => setActiveTab('events')}
-            >
-              Room Lifecycle Events ({roomEvents.length})
-            </button>
-          </div>
-        </div>
-
-        {activeTab === 'rooms' && (
-          <>
+        <>
             {roomError && (
               <div className="alert-box error" style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -315,7 +307,7 @@ export default function RoomsView({
                   onClick={() => onRequestRooms(roomListPage - 1)}
                   style={{ height: 28, fontSize: 11 }}
                 >
-                  ← Previous
+                  â† Previous
                 </button>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                   Page {roomListPage} of {roomListTotalPages}
@@ -326,46 +318,11 @@ export default function RoomsView({
                   onClick={() => onRequestRooms(roomListPage + 1)}
                   style={{ height: 28, fontSize: 11 }}
                 >
-                  Next →
+                  Next â†’
                 </button>
               </div>
             )}
           </>
-        )}
-
-        {/* Room Lifecycle Events */}
-        {activeTab === 'events' && (
-          <div className="presence-log-panel">
-            <div style={{ marginBottom: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
-              Real-time audit log of <code>room_user_joined</code>, <code>room_user_left</code>, and room creation events.
-            </div>
-
-            {roomEvents.length === 0 ? (
-              <div className="empty-state" style={{ padding: 30 }}>
-                <div className="empty-state__icon">📡</div>
-                <div className="empty-state__title">No room events captured yet</div>
-                <div className="empty-state__desc">Member join/leave events for joined rooms will append here.</div>
-              </div>
-            ) : (
-              <div className="presence-events-list">
-                {roomEvents.map(evt => (
-                  <div key={evt.id} className="presence-event-item">
-                    <span className={`presence-pill ${evt.type === 'user_joined' ? 'join' : evt.type === 'created' ? 'join' : 'leave'}`}>
-                      {evt.type === 'user_joined' && '+ ROOM JOIN'}
-                      {evt.type === 'user_left' && '- ROOM LEAVE'}
-                      {evt.type === 'created' && '★ CREATED'}
-                    </span>
-                    <span className="presence-user mono">#{evt.room}</span>
-                    <span className="presence-detail">User <strong>{evt.username}</strong> {evt.type.replace('_', ' ')}</span>
-                    <span className="presence-time text-secondary">
-                      {evt.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Room Members Modal */}
@@ -427,7 +384,7 @@ export default function RoomsView({
 
                   {(!roomMembers[selectedRoomForMembers] || roomMembers[selectedRoomForMembers].length === 0) ? (
                     <div style={{ padding: '20px 0', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 13 }}>
-                      Querying room members from server…
+                      Querying room members from serverâ€¦
                     </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>

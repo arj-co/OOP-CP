@@ -10,9 +10,14 @@ import { formatFileSize } from '../utils/format';
 interface AttachmentCardProps {
   attachment: AttachmentMetadata;
   fetchAttachmentUrl: (attachmentId: string, download?: boolean) => Promise<string>;
+  onOpenLightbox?: (attachment: AttachmentMetadata, url: string) => void;
 }
 
-export default function AttachmentCard({ attachment, fetchAttachmentUrl }: AttachmentCardProps) {
+export default function AttachmentCard({
+  attachment,
+  fetchAttachmentUrl,
+  onOpenLightbox,
+}: AttachmentCardProps) {
   const [loaded, setLoaded] = useState<{ id: string; url: string | null; error: string | null }>({
     id: '',
     url: null,
@@ -87,13 +92,18 @@ export default function AttachmentCard({ attachment, fetchAttachmentUrl }: Attac
         <div className="attachment-card__media">
           {loading && <div className="attachment-card__loading">Loading image…</div>}
           {blobUrl && (
-            <a href={blobUrl} target="_blank" rel="noopener noreferrer" title="Open full image">
+            <button
+              type="button"
+              className="attachment-card__img-btn"
+              onClick={() => onOpenLightbox?.(attachment, blobUrl)}
+              title="View full screen"
+            >
               <img
                 src={blobUrl}
                 alt={attachment.filename}
                 className="attachment-card__image"
               />
-            </a>
+            </button>
           )}
         </div>
       )}
