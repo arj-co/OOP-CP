@@ -189,6 +189,7 @@ std::vector<std::string> RoomManager::getRoomNames() const {
 
 bool RoomManager::getRoomMemberNames(const std::string& roomName, SOCKET requesterSocket,
                                      std::vector<std::string>& outMembers, std::string& outCanonicalRoom,
+                                     int64_t& outInstanceId,
                                      std::string& outErrCode, std::string& outErrMsg) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = findRoomIter(roomName);
@@ -213,6 +214,7 @@ bool RoomManager::getRoomMemberNames(const std::string& roomName, SOCKET request
     }
 
     outCanonicalRoom = it->name;
+    outInstanceId = it->instanceId;
     outMembers.reserve(it->members.size());
     for (const auto& m : it->members) {
         outMembers.push_back(m.username);

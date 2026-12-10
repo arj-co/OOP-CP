@@ -106,6 +106,14 @@ export interface RoomLifecycleEvent {
   username: string;
 }
 
+/* ── Short-lived access details for a room's LiveKit meeting ───────── */
+export interface RoomMeetingCredentials {
+  serverUrl: string;
+  token: string;
+  room: string;
+  participantName: string;
+}
+
 /* ── Live call state (ephemeral; never persisted in message history) ── */
 export type CallMode = 'audio' | 'video';
 export type CallDirection = 'incoming' | 'outgoing';

@@ -16,6 +16,7 @@ interface ChatsViewProps {
   api: ChatSocketAPI;
   activeContext: ChatContext;
   onContextChange: (ctx: ChatContext) => void;
+  onJoinRoomMeeting: (room: string) => void;
 }
 
 const contextTitle = (ctx: ChatContext): string => {
@@ -51,7 +52,7 @@ function filterMessages(messages: ChatMessage[], ctx: ChatContext, _me: string):
   });
 }
 
-export default function ChatsView({ api, activeContext, onContextChange }: ChatsViewProps) {
+export default function ChatsView({ api, activeContext, onContextChange, onJoinRoomMeeting }: ChatsViewProps) {
   const { username, onlineUsers, joinedRooms, messages } = api;
   const [selectedMessage, setSelectedMessage] = useState<ChatMessage | null>(null);
 
@@ -135,6 +136,17 @@ export default function ChatsView({ api, activeContext, onContextChange }: Chats
                   <IcVideo size={16} />
                 </button>
               </>
+            )}
+            {activeContext.type === 'room' && (
+              <button
+                type="button"
+                className="btn btn-secondary room-meeting-start"
+                title={`Join the video meeting in #${activeContext.room}`}
+                disabled={!joinedRooms.includes(activeContext.room) || Boolean(api.call)}
+                onClick={() => onJoinRoomMeeting(activeContext.room)}
+              >
+                <IcVideo size={15} /> Join meeting
+              </button>
             )}
             {visibleMessages.length > 0 && (
               <button

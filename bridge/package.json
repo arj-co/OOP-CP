@@ -7,6 +7,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
+    "livekit:local-proxy": "tsx src/local-livekit-proxy.ts",
     "test": "tsx test/bridge.integration.test.ts",
     "test:attachments": "tsx test/attachments.unit.test.ts && tsx test/attachments.integration.test.ts"
   },
@@ -19,6 +20,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "livekit-server-sdk": "^2.20.2",
     "ws": "^8.18.0"
   },
   "devDependencies": {

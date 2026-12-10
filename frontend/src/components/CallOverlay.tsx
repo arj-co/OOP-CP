@@ -1,5 +1,5 @@
 /** One-to-one voice/video call UI and WebRTC peer connection lifecycle. */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ActiveCallState, CallSignal } from '../types';
 
 interface CallOverlayProps {
@@ -37,10 +37,8 @@ export default function CallOverlay({
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState('Preparing call');
 
-  const localVideoRef = useRef<HTMLVideoElement>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement>(null);
-  const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const peerRef = useRef<RTCPeerConnection | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const incomingSignalsRef = useRef<CallSignal[]>(signals);
   const processedSignalsRef = useRef(new Set<string>());
   const processSignalsRef = useRef<(() => Promise<void>) | null>(null);
@@ -51,19 +49,22 @@ export default function CallOverlay({
   const callDirection = call?.direction;
   const shouldConnect = call?.status === 'connecting' || call?.status === 'active';
 
-  useEffect(() => {
-    if (!localVideoRef.current) return;
-    localVideoRef.current.srcObject = localStream;
-    if (localStream) void localVideoRef.current.play().catch(() => undefined);
-  }, [localStream, cameraEnabled]);
+  const bindLocalVideo = useCallback((element: HTMLVideoElement | null) => {
+    if (!element) return;
+    element.srcObject = localStream;
+    if (localStream) void element.play().catch(() => undefined);
+  }, [localStream]);
 
-  useEffect(() => {
-    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = remoteStream;
-    if (remoteVideoRef.current && remoteStream) void remoteVideoRef.current.play().catch(() => undefined);
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = remoteStream;
-      if (remoteStream) void remoteAudioRef.current.play().catch(() => undefined);
-    }
+  const bindRemoteVideo = useCallback((element: HTMLVideoElement | null) => {
+    if (!element) return;
+    element.srcObject = remoteStream;
+    if (remoteStream) void element.play().catch(() => undefined);
+  }, [remoteStream]);
+
+  const bindRemoteAudio = useCallback((element: HTMLAudioElement | null) => {
+    if (!element) return;
+    element.srcObject = remoteStream;
+    if (remoteStream) void element.play().catch(() => undefined);
   }, [remoteStream]);
 
   useEffect(() => {
@@ -74,6 +75,7 @@ export default function CallOverlay({
     let stream: MediaStream | null = null;
     let draining = false;
     let mediaReady = false;
+    let localTracksAttached = false;
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     const pendingCandidates: RTCIceCandidateInit[] = [];
     processedSignalsRef.current.clear();
@@ -82,6 +84,7 @@ export default function CallOverlay({
     setConnectionState('Preparing call');
     setMuted(false);
     setCameraEnabled(callMode === 'video');
+    remoteStreamRef.current = null;
 
     const addPendingCandidates = async () => {
       if (!peer?.remoteDescription) return;
@@ -89,6 +92,12 @@ export default function CallOverlay({
         const candidate = pendingCandidates.shift();
         if (candidate) await peer.addIceCandidate(candidate);
       }
+    };
+
+    const attachLocalTracks = () => {
+      if (!peer || !stream || localTracksAttached) return;
+      for (const track of stream.getTracks()) peer.addTrack(track, stream);
+      localTracksAttached = true;
     };
 
     const processIncomingSignals = async () => {
@@ -109,6 +118,10 @@ export default function CallOverlay({
           } else if (next.signalType === 'offer' && next.description && callDirection === 'incoming') {
             await peer.setRemoteDescription(next.description);
             if (cancelled) return;
+            // Match local tracks to the media sections from the caller's offer
+            // before building the answer. Adding tracks before setRemoteDescription
+            // can leave a callee camera on an unnegotiated video transceiver.
+            attachLocalTracks();
             await addPendingCandidates();
             const answer = await peer.createAnswer();
             await peer.setLocalDescription(answer);
@@ -146,12 +159,18 @@ export default function CallOverlay({
         }
       };
       peer.ontrack = (event) => {
-        if (event.streams[0]) {
-          setRemoteStream(event.streams[0]);
-        } else {
-          const received = new MediaStream([event.track]);
-          setRemoteStream(received);
+        const aggregate = remoteStreamRef.current ?? new MediaStream();
+        const tracks = event.streams[0]?.getTracks() ?? [event.track];
+        for (const track of tracks) {
+          if (!aggregate.getTracks().some((currentTrack) => currentTrack.id === track.id)) {
+            aggregate.addTrack(track);
+          }
         }
+        remoteStreamRef.current = aggregate;
+        // Create a fresh MediaStream identity on every track event. Some
+        // browsers reuse the same stream object as audio and video arrive,
+        // which otherwise leaves React showing the initial audio-only view.
+        setRemoteStream(new MediaStream(aggregate.getTracks()));
       };
       peer.onconnectionstatechange = () => {
         if (!peer) return;
@@ -178,11 +197,6 @@ export default function CallOverlay({
         }
       };
 
-      // Keep a video media section in the offer even if this device later has
-      // to fall back to microphone-only capture. The other peer can still send
-      // video, and both peers retain working audio.
-      if (callMode === 'video') peer.addTransceiver('video', { direction: 'sendrecv' });
-
       let videoUnavailable = false;
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callMode === 'video' });
@@ -198,10 +212,15 @@ export default function CallOverlay({
       setLocalStream(stream);
       setCameraEnabled(stream.getVideoTracks().some((track) => track.enabled));
       if (videoUnavailable) setMediaNotice('Camera unavailable. Continuing with voice only.');
-      for (const track of stream.getTracks()) peer.addTrack(track, stream);
       mediaReady = true;
 
       if (callDirection === 'outgoing') {
+        attachLocalTracks();
+        // A video call still needs a video m-line if the caller has no camera,
+        // so the callee can send video back if its camera is available.
+        if (callMode === 'video' && stream.getVideoTracks().length === 0) {
+          peer.addTransceiver('video', { direction: 'recvonly' });
+        }
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
         const description = peer.localDescription?.toJSON() ?? offer;
@@ -226,6 +245,7 @@ export default function CallOverlay({
       peer?.close();
       if (peerRef.current === peer) peerRef.current = null;
       stream?.getTracks().forEach((track) => track.stop());
+      remoteStreamRef.current = null;
       setLocalStream((current) => (current === stream ? null : current));
       setRemoteStream(null);
     };
@@ -296,18 +316,30 @@ export default function CallOverlay({
                   <div className="call-video-grid">
                     <div className="call-video call-video--remote">
                       {remoteStream?.getVideoTracks().length ? (
-                        <video ref={remoteVideoRef} autoPlay playsInline muted />
+                        <video
+                          ref={bindRemoteVideo}
+                          autoPlay
+                          playsInline
+                          muted
+                          onLoadedMetadata={(event) => { void event.currentTarget.play().catch(() => undefined); }}
+                        />
                       ) : (
                         <div className="call-video__placeholder">
                           {remoteStream ? 'Voice only' : connectionState}
                         </div>
                       )}
                       <span>{call.peer}</span>
-                      <audio className="call-audio-output" ref={remoteAudioRef} autoPlay />
+                      <audio className="call-audio-output" ref={bindRemoteAudio} autoPlay />
                     </div>
                     <div className="call-video call-video--local">
                       {localVideoTrack && cameraEnabled ? (
-                        <video ref={localVideoRef} autoPlay playsInline muted />
+                        <video
+                          ref={bindLocalVideo}
+                          autoPlay
+                          playsInline
+                          muted
+                          onLoadedMetadata={(event) => { void event.currentTarget.play().catch(() => undefined); }}
+                        />
                       ) : (
                         <div className="call-video__placeholder">Camera off</div>
                       )}
@@ -318,7 +350,7 @@ export default function CallOverlay({
                   <div className="call-audio-stage">
                     <div className="call-avatar">{call.peer.slice(0, 2).toUpperCase()}</div>
                     <span>{connectionState}</span>
-                    <audio ref={remoteAudioRef} autoPlay />
+                    <audio ref={bindRemoteAudio} autoPlay />
                   </div>
                 )}
                 {mediaNotice && <p className="call-panel__notice">{mediaNotice}</p>}

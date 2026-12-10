@@ -392,6 +392,7 @@ Response:
   "id": "req-rm-1",
   "status": "ok",
   "room": "gaming",
+  "room_instance_id": 42,
   "members": ["Alice", "Bob"],
   "count": 2,
   "total_members": 2,
@@ -399,6 +400,12 @@ Response:
   "total_pages": 1
 }
 ```
+
+`room_instance_id` identifies this active generation of the room. It is
+returned only after the server confirms the requester is a current member.
+Clients may ignore it for ordinary member listing; the bridge uses it to
+isolate the room's optional real-time meeting from later rooms with the same
+name.
 
 ---
 

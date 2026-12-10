@@ -109,6 +109,7 @@ struct StructuredMessage {
     int totalUsers{0};       // Total online user count across all pages
     int totalRooms{0};       // Total room count across all pages
     int totalMembers{0};     // Total room member count across all pages
+    int64_t roomInstanceId{0}; // Stable ID for an active room generation
     int page{0};             // Page number (1-indexed)
     int limit{0};            // Page limit requested
     int totalPages{0};       // Total pages calculated
@@ -153,6 +154,7 @@ struct StructuredMessage {
         if (totalUsers > 0) obj.set("total_users", json::JsonValue(totalUsers));
         if (totalRooms > 0) obj.set("total_rooms", json::JsonValue(totalRooms));
         if (totalMembers > 0) obj.set("total_members", json::JsonValue(totalMembers));
+        if (roomInstanceId > 0) obj.set("room_instance_id", json::JsonValue(roomInstanceId));
 
         if (!conversationType.empty()) obj.set("conversation_type", json::JsonValue(conversationType));
         if (!withUser.empty()) obj.set("with", json::JsonValue(withUser));
@@ -349,6 +351,7 @@ struct StructuredMessage {
         outMsg.totalUsers = static_cast<int>(root.getInt("total_users", 0));
         outMsg.totalRooms = static_cast<int>(root.getInt("total_rooms", 0));
         outMsg.totalMembers = static_cast<int>(root.getInt("total_members", 0));
+        outMsg.roomInstanceId = root.getInt("room_instance_id", 0);
         outMsg.count = static_cast<int>(root.getInt("count", 0));
 
         outMsg.conversationType = root.getString("conversation_type");
@@ -806,7 +809,7 @@ struct StructuredMessage {
         return m;
     }
 
-    static StructuredMessage createRoomMembersResp(std::string_view room, const std::vector<std::string>& memberList, int totalMembers, int page, int totalPages, std::string_view id = "") {
+    static StructuredMessage createRoomMembersResp(std::string_view room, const std::vector<std::string>& memberList, int totalMembers, int page, int totalPages, int64_t roomInstanceId = 0, std::string_view id = "") {
         StructuredMessage m;
         m.type = std::string(TYPE_ROOM_MEMBERS_RESP);
         m.status = std::string(STATUS_OK);
@@ -816,6 +819,7 @@ struct StructuredMessage {
         m.totalMembers = totalMembers;
         m.page = page;
         m.totalPages = totalPages;
+        m.roomInstanceId = roomInstanceId;
         m.id = std::string(id);
         return m;
     }

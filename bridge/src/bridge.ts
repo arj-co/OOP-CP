@@ -10,6 +10,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import crypto from 'crypto';
+import { AccessToken } from 'livekit-server-sdk';
 import { WebSocket, WebSocketServer, RawData } from 'ws';
 import { BridgeConfig } from './config.js';
 import { AuthSessionStore, type AuthenticatedIdentity } from './auth.js';
@@ -494,6 +495,112 @@ export class ChatWebSocketBridge {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/rooms/meeting-token') {
+      const identity = this.authStore.verifyBearerHeader(req.headers.authorization);
+      if (!identity) {
+        this.sendJson(res, 401, { error: 'Authentication required', code: 'ERR_UNAUTHORIZED' });
+        req.resume();
+        return;
+      }
+
+      if (!this.config.livekitUrl || !this.config.livekitApiKey || !this.config.livekitApiSecret) {
+        this.sendJson(res, 503, {
+          error: 'Group meetings are not configured. Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET on the bridge.',
+          code: 'ERR_LIVEKIT_NOT_CONFIGURED',
+        });
+        req.resume();
+        return;
+      }
+      let livekitServerUrl: URL;
+      try {
+        livekitServerUrl = new URL(this.config.livekitUrl);
+      } catch {
+        this.sendJson(res, 503, {
+          error: 'LIVEKIT_URL must be a valid secure WebSocket URL (wss://...).',
+          code: 'ERR_LIVEKIT_CONFIGURATION',
+        });
+        req.resume();
+        return;
+      }
+      if (livekitServerUrl.protocol !== 'wss:' || !livekitServerUrl.hostname) {
+        this.sendJson(res, 503, {
+          error: 'LIVEKIT_URL must be a secure WebSocket URL (wss://...).',
+          code: 'ERR_LIVEKIT_CONFIGURATION',
+        });
+        req.resume();
+        return;
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        body = await this.readJsonBody(req, 4096);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid request body';
+        this.sendJson(res, 400, { error: message, code: 'ERR_INVALID_REQUEST' });
+        return;
+      }
+
+      const requestedRoom = typeof body.room === 'string' ? body.room.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(requestedRoom)) {
+        this.sendJson(res, 400, { error: 'Provide a valid room name.', code: 'ERR_INVALID_ROOM' });
+        return;
+      }
+
+      let membership: Record<string, unknown>;
+      try {
+        membership = await this.sendBridgeRpc(identity.wsSessionId, {
+          type: 'room_members_req',
+          room: requestedRoom,
+          page: 1,
+          limit: 1,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Could not verify room membership';
+        this.sendJson(res, 503, { error: message, code: 'ERR_ROOM_CHECK_UNAVAILABLE' });
+        return;
+      }
+
+      if (membership.type === 'error' || membership.status !== 'ok') {
+        const code = typeof membership.code === 'string' ? membership.code : 'ERR_ROOM_ACCESS';
+        const status = code === 'ERR_NOT_IN_ROOM' ? 403 : code === 'ERR_ROOM_NOT_FOUND' ? 404 : 400;
+        this.sendJson(res, status, {
+          error: typeof membership.detail === 'string' ? membership.detail : 'You must be a current member of this room.',
+          code,
+        });
+        return;
+      }
+
+      const roomInstanceId = membership.room_instance_id;
+      const canonicalRoom = membership.room;
+      if (!Number.isSafeInteger(roomInstanceId) || typeof roomInstanceId !== 'number' || roomInstanceId <= 0 || typeof canonicalRoom !== 'string') {
+        this.sendJson(res, 502, { error: 'The chat server did not return a valid room identity.', code: 'ERR_INVALID_ROOM_IDENTITY' });
+        return;
+      }
+
+      const mediaRoom = `chatroom-${roomInstanceId}`;
+      const accessToken = new AccessToken(this.config.livekitApiKey, this.config.livekitApiSecret, {
+        identity: `account-${identity.userId}-${crypto.randomBytes(8).toString('hex')}`,
+        name: identity.username,
+        ttl: '5m',
+      });
+      accessToken.addGrant({
+        roomJoin: true,
+        room: mediaRoom,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: true,
+      });
+
+      const token = await accessToken.toJwt();
+      this.sendJson(res, 200, {
+        serverUrl: livekitServerUrl.toString().replace(/\/$/, ''),
+        token,
+        room: canonicalRoom,
+        participantName: identity.username,
+      });
+      return;
+    }
+
     if (req.method === 'GET' && (pathname === '/health' || pathname === '/')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -560,12 +667,46 @@ export class ChatWebSocketBridge {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingBridgeRpcs.delete(rpcId);
-        reject(new Error('Bridge-to-server attachment RPC timed out'));
+        reject(new Error('Bridge-to-server RPC timed out'));
       }, 5000);
 
       this.pendingBridgeRpcs.set(rpcId, { resolve, reject, timer });
       session.tcpSocket.write(frame);
     });
+  }
+
+  private sendJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>): void {
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(JSON.stringify(body));
+  }
+
+  private async readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > maxBytes) {
+        req.resume();
+        throw new Error('Request body is too large');
+      }
+      chunks.push(buffer);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      throw new Error('Request body must be valid JSON');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Request body must be a JSON object');
+    }
+    return parsed as Record<string, unknown>;
   }
 
   private async rpcRegisterAttachment(record: AttachmentRecord, identity: AuthenticatedIdentity): Promise<void> {

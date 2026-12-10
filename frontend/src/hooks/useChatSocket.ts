@@ -24,6 +24,7 @@ import type {
   ProtocolFrame,
   PresenceEvent,
   RoomLifecycleEvent,
+  RoomMeetingCredentials,
 } from '../types';
 import { MAX_WIRE_FRAME_BYTES } from '../protocol';
 
@@ -137,6 +138,7 @@ export interface ChatSocketAPI {
   markCallActive(): void;
   sendCallSignal(callId: string, signal: Omit<CallSignal, 'id' | 'callId' | 'from'>): boolean;
   getIceServers(): Promise<RTCIceServer[]>;
+  getRoomMeetingCredentials(room: string): Promise<RoomMeetingCredentials>;
   clearCallError(): void;
 
   // Messaging
@@ -992,6 +994,38 @@ export function useChatSocket(): ChatSocketAPI {
     return Array.isArray(body.iceServers) ? body.iceServers : [];
   }, []);
 
+  const getRoomMeetingCredentials = useCallback(async (room: string): Promise<RoomMeetingCredentials> => {
+    const token = authTokenRef.current;
+    const baseUrl = httpBaseUrlRef.current;
+    if (!token || !baseUrl) throw new Error('Sign in before joining a room meeting.');
+
+    const response = await fetch(`${baseUrl}/api/rooms/meeting-token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ room }),
+      cache: 'no-store',
+    });
+
+    const responseText = await response.text();
+    let body: Partial<RoomMeetingCredentials> & { error?: string };
+    try {
+      body = JSON.parse(responseText) as Partial<RoomMeetingCredentials> & { error?: string };
+    } catch {
+      const message = response.status === 404
+        ? 'The bridge does not have group-meeting support loaded. Restart it from the current feature branch.'
+        : `The bridge returned an invalid response (${response.status}).`;
+      throw new Error(message);
+    }
+    if (!response.ok) throw new Error(body.error || 'Could not join this room meeting.');
+    if (!body.serverUrl || !body.token || !body.room || !body.participantName) {
+      throw new Error('The bridge returned incomplete meeting details.');
+    }
+    return body as RoomMeetingCredentials;
+  }, []);
+
   const clearCallError = useCallback(() => setCallError(null), []);
 
   // ── Connect ───────────────────────────────────────────────────────────
@@ -1427,6 +1461,7 @@ export function useChatSocket(): ChatSocketAPI {
     markCallActive,
     sendCallSignal,
     getIceServers,
+    getRoomMeetingCredentials,
     clearCallError,
     sendPublic,
     sendPrivate,
