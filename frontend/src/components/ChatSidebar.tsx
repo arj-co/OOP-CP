@@ -72,8 +72,8 @@ export default function ChatSidebar({
           tabIndex={0}
           onKeyDown={e => e.key === 'Enter' && onContextChange({ type: 'global' })}
         >
-          <div className="sidebar__item-avatar" style={{ borderRadius: 8, background: '#E6F4F2', color: 'var(--accent)', fontSize: 16 }}>
-            🌐
+          <div className="sidebar__item-avatar" style={{ background: 'var(--surface-2)', color: 'var(--text-primary)', }}>
+            ALL
           </div>
           <div className="sidebar__item-info">
             <div className="sidebar__item-name">Global</div>

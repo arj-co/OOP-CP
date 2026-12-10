@@ -74,7 +74,7 @@ export default function LoginModal({ status, error, onConnect }: LoginModalProps
 
         <h1 className="modal-card__title">ChatDesk</h1>
         <p className="modal-card__subtitle">
-          Connect to your TCP Chat System via the WebSocket bridge.
+          Private by default. Messages, files and calls are encrypted on your device.
         </p>
 
         <div className="modal-card__form">
@@ -146,7 +146,7 @@ export default function LoginModal({ status, error, onConnect }: LoginModalProps
           </button>
 
           <p className="text-xs text-secondary" style={{ textAlign: 'center', marginTop: 4 }}>
-            Secure bridge :8081 · Frontend :5173 (server stays local to host laptop)
+            Your keys stay in this browser. The server only relays ciphertext.
           </p>
         </div>
       </div>

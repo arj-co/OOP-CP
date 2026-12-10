@@ -741,7 +741,7 @@ export class ChatWebSocketBridge {
           return;
         }
         case '/api/e2ee/keypackages/claim': {
-          this.sendJson(res, 200, { packages: directory.claimKeyPackages(text(body.account)) });
+          this.sendJson(res, 200, { packages: directory.claimKeyPackages(text(body.account), identity.username) });
           return;
         }
         case '/api/e2ee/mailbox': {

@@ -9,6 +9,7 @@
     "dev": "node --env-file-if-exists=.env.local --import tsx src/index.ts",
     "livekit:local-proxy": "node --env-file-if-exists=.env.local --import tsx src/local-livekit-proxy.ts",
     "test": "tsx test/bridge.integration.test.ts",
+    "test:e2ee-directory": "tsx test/e2ee-directory.unit.test.ts",
     "test:attachments": "tsx test/attachments.unit.test.ts && tsx test/attachments.integration.test.ts"
   },
   "keywords": [

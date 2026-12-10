@@ -105,19 +105,36 @@ t.toJwt().then(j => console.log(j));'''], cwd=BRIDGE_DIR, capture_output=True, t
       const vids = [];
       room.on(lk.RoomEvent.TrackSubscribed, track => { if (track.kind === 'video') { const v = track.attach(); v.muted = true; document.body.appendChild(v); v.play().catch(() => {}); vids.push(v); } });
       await room.connect('wss://127.0.0.1:7443', token, { autoSubscribe: true });
-      await new Promise(r => setTimeout(r, 6000));
-      const stats = [];
-      for (const pub of [...room.remoteParticipants.values()].flatMap(p => [...p.trackPublications.values()])) {
-        if (pub.kind !== 'video' || !pub.track) continue;
-        const report = await pub.track.receiver.getStats();
-        report.forEach(s => { if (s.type === 'inbound-rtp') stats.push({ received: s.packetsReceived, decoded: s.framesDecoded }); });
-      }
-      return { participants: room.remoteParticipants.size, tracks: vids.length, shown: vids.filter(v => v.videoWidth > 0).length, stats };
+      const sample = async () => {
+        const stats = [];
+        for (const pub of [...room.remoteParticipants.values()].flatMap(p => [...p.trackPublications.values()])) {
+          if (pub.kind !== 'video' || !pub.track) continue;
+          const report = await pub.track.receiver.getStats();
+          report.forEach(s => { if (s.type === 'inbound-rtp') stats.push({ received: s.packetsReceived, decoded: s.framesDecoded, keyframes: s.keyFramesDecoded, dropped: s.framesDropped, codec: (report.get(s.codecId) || {}).mimeType }); });
+        }
+        return stats;
+      };
+      const timeline = [];
+      for (let i = 0; i < 12; i++) { await new Promise(r => setTimeout(r, 1000)); timeline.push((await sample()).map(s => s.decoded)); }
+      const stats = await sample();
+      // Share of pixels that look like Chrome's green fake-camera picture.
+      const green = v => { const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; const g = c.getContext('2d'); g.drawImage(v, 0, 0);
+        const d = g.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 1] > d[i] + 40 && d[i + 1] > d[i + 2] + 40) n++; return n / (d.length / 4); };
+      window.__green = green;
+      const frames = vids.filter(v => v.videoWidth > 0).map(green);
+      return { frames, participants: room.remoteParticipants.size, tracks: vids.length, shown: vids.filter(v => v.videoWidth > 0).length, sizes: vids.map(v => [v.videoWidth, v.videoHeight, v.readyState]), timeline, stats };
     }''', token)
     assert seen['participants'] == 2 and seen['tracks'] >= 2, seen
     assert sum(s['received'] for s in seen['stats']) > 50, seen
-    assert seen['shown'] == 0 and all((s['decoded'] or 0) == 0 for s in seen['stats']), seen
-    ok(f'observer with a valid SFU token but no MLS key receives packets and decodes nothing {json.dumps(seen["stats"])}')
+    # Ciphertext occasionally parses as one junk frame (the VP8 header is not encrypted), so the check is
+    # that no stream plays and nothing decoded looks like the camera picture. Control: a member's view does.
+    control = alice.js('''() => { const g = v => { const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; const x = c.getContext('2d'); x.drawImage(v, 0, 0);
+        const d = x.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 1] > d[i] + 40 && d[i + 1] > d[i + 2] + 40) n++; return n / (d.length / 4); };
+      return Math.min(...[...document.querySelectorAll('.meeting-tile video')].filter(v => v.videoWidth > 0).map(g)); }''')
+    assert control > 0.5, control
+    assert all((s['decoded'] or 0) <= 2 for s in seen['stats']), seen
+    assert all(share < 0.02 for share in seen['frames']), seen
+    ok(f'observer with a valid SFU token but no MLS key receives packets but no picture: decoded frames {[x["decoded"] for x in seen["stats"]]} of {[x["received"] for x in seen["stats"]]} packets, camera-like pixels {seen["frames"]} vs {control:.2f} for a member')
     spy.context.close()
 
     # Membership change: carol joins the room → new epoch → new media key; everyone still sees everyone.

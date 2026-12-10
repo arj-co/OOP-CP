@@ -21,6 +21,10 @@ export const MAX_DEVICES = 8;
 export const MAX_KEY_PACKAGES_PER_DEVICE = 50;
 export const MAX_KEY_PACKAGE_CHARS = 8 * 1024;
 export const MAX_MAILBOX_ITEMS = 200;
+/** One sender may not fill someone else's mailbox on their own. */
+export const MAX_MAILBOX_ITEMS_PER_SENDER = 40;
+/** Claims of one account's key packages by one caller, per minute. */
+export const MAX_CLAIMS_PER_MINUTE = 20;
 export const MAX_MAILBOX_PAYLOAD_CHARS = 256 * 1024;
 export const MAX_BACKUP_CHARS = 8 * 1024 * 1024;
 
@@ -115,6 +119,7 @@ export function verifySignedManifest(signed: SignedManifest): DeviceManifest {
 
 export class E2eeDirectory {
   private readonly accounts = new Map<string, AccountRecord>();
+  private readonly recentClaims = new Map<string, number[]>();
 
   constructor(private readonly storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true, mode: 0o700 });
@@ -219,7 +224,16 @@ export class E2eeDirectory {
   }
 
   /** Hands out one key package per active device; the last-resort package is reused when the pool is empty. */
-  claimKeyPackages(account: string): Array<{ device_id: string; package: string; one_use: boolean }> {
+  claimKeyPackages(account: string, caller: string): Array<{ device_id: string; package: string; one_use: boolean }> {
+    // Stops one signed-in user from draining another account's one-use packages.
+    const key = `${normalizeAccount(caller)}\u0000${normalizeAccount(account)}`;
+    const now = Date.now();
+    const recent = (this.recentClaims.get(key) ?? []).filter(time => now - time < 60_000);
+    if (recent.length >= MAX_CLAIMS_PER_MINUTE) {
+      throw new DirectoryError(429, 'ERR_E2EE_RATE_LIMIT', 'Too many key requests for that account; try again shortly');
+    }
+    recent.push(now);
+    this.recentClaims.set(key, recent);
     const record = this.load(account);
     const claimed: Array<{ device_id: string; package: string; one_use: boolean }> = [];
     for (const device of this.activeDevices(account)) {
@@ -244,6 +258,9 @@ export class E2eeDirectory {
     const queue = record.mailbox[toDevice] ?? [];
     if (queue.length >= MAX_MAILBOX_ITEMS) {
       throw new DirectoryError(429, 'ERR_E2EE_MAILBOX_FULL', 'That device has too many undelivered items');
+    }
+    if (queue.filter(item => item.from === from).length >= MAX_MAILBOX_ITEMS_PER_SENDER) {
+      throw new DirectoryError(429, 'ERR_E2EE_MAILBOX_FULL', 'You have too many undelivered items for that device');
     }
     queue.push({ id: crypto.randomUUID(), from, payload, posted_at: Math.floor(Date.now() / 1000) });
     record.mailbox[toDevice] = queue;

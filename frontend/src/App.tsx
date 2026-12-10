@@ -53,7 +53,8 @@ export default function App() {
   }, [api]);
 
   useEffect(() => {
-    ((window as unknown) as Record<string, unknown>).__chatSocketAPI = api;
+    // Debug/test handle; never exposed in a production build.
+    if (import.meta.env.DEV) ((window as unknown) as Record<string, unknown>).__chatSocketAPI = api;
   }, [api]);
 
   const showLogin = api.status !== 'connected' || !api.username;

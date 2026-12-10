@@ -182,7 +182,7 @@ export default function SecurityView({ security, actions, knownUsers = [] }: Pro
             <li key={device.id} className="security-list__item">
               <div>
                 <strong>{device.current ? 'This browser' : `Device ${shortId(device.id)}`}</strong>
-                <span className="security-sub security-mono">{groupHex(device.fingerprint.slice(0, 16))} · added {day(device.added_at)}</span>
+                <span className="security-sub security-mono" style={{ marginLeft: 10 }}>{groupHex(device.fingerprint.slice(0, 16))} · added {day(device.added_at)}</span>
               </div>
               {!device.current && !locked && (
                 revoking === device.id ? (
