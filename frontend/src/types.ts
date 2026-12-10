@@ -145,4 +145,11 @@ export type ChatContext =
   | { type: 'dm'; peer: string };
 
 /* ── Navigation views ────────────────────────────────────────────── */
-export type NavView = 'chats' | 'people' | 'rooms' | 'history' | 'security' | 'lab';
+export type NavView = 'chats' | 'groups' | 'contacts' | 'starred' | 'archived' | 'security' | 'settings';
+
+/* ── Per-conversation user preferences (starred, archived, muted) ── */
+export interface ConversationPrefs {
+  starred?: boolean;
+  archived?: boolean;
+  muted?: boolean;
+}

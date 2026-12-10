@@ -8,6 +8,7 @@ import {
 } from 'livekit-client';
 import type { RoomMeetingCredentials } from '../types';
 import { MlsLiveKitKeyProvider } from '../crypto/livekit';
+import { IcMaximize, IcMinimize, IcVideo } from './icons';
 
 interface GroupMeetingOverlayProps {
   roomName: string;
@@ -368,6 +369,37 @@ export default function GroupMeetingOverlay({ roomName, getCredentials, getMedia
     }
   };
 
+  const [minimized, setMinimized] = useState(false);
+
+  if (minimized) {
+    return (
+      <div className="floating-call-pill" role="region" aria-label={`Meeting in #${roomName}`}>
+        <IcVideo size={15} />
+        <div className="floating-call-pill__info">
+          <strong>#{roomName}</strong>
+          <span>{participants.length} in meeting</span>
+        </div>
+        <button
+          type="button"
+          className="btn btn-ghost btn-icon"
+          onClick={() => setMinimized(false)}
+          title="Expand meeting"
+          aria-label="Expand meeting"
+        >
+          <IcMaximize size={14} />
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+          onClick={onClose}
+        >
+          Leave
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="call-overlay meeting-overlay" role="presentation">
       <section className="meeting-panel" role="dialog" aria-modal="true" aria-label={`Video meeting in ${roomName}`}>
@@ -382,6 +414,15 @@ export default function GroupMeetingOverlay({ roomName, getCredentials, getMedia
             <span className={`call-status${connectionLabel === 'Connected' ? ' is-active' : ''}`}>
               {connectionLabel}
             </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={() => setMinimized(true)}
+              title="Minimize meeting"
+              aria-label="Minimize meeting"
+            >
+              <IcMinimize size={14} />
+            </button>
             <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="Close meeting">
               Close
             </button>

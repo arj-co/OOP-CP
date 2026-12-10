@@ -59,7 +59,7 @@ function clientFor(server: Server, account: string): E2eeDirectoryClient {
     },
     async putManifest(signed, reset) { d.putManifest(account, signed, reset); },
     async putKeyPackages(deviceId, packages, fallback) { return d.putKeyPackages(account, deviceId, packages, fallback); },
-    async claimKeyPackages(target) { return d.claimKeyPackages(target); },
+    async claimKeyPackages(target) { return d.claimKeyPackages(target, account); },
     async postMailbox(toAccount, toDevice, payload) { d.postMailbox(toAccount, toDevice, account, payload); },
     async drainMailbox(deviceId) { return d.drainMailbox(account, deviceId); },
     async putBackup(deviceId, blob) { d.putBackup(account, deviceId, blob); },
@@ -265,7 +265,7 @@ test('a revoked device cannot read later messages and locks itself', async () =>
   assert.equal((await phone.session.snapshot()).status, 'revoked');
   await assert.rejects(() => phone.session.encryptDirect('bob', 'x'), /removed from your account/);
   // The directory no longer hands out key packages for the revoked phone.
-  assert.equal(server.directory.claimKeyPackages('alice').length, 1);
+  assert.equal(server.directory.claimKeyPackages('alice', 'bob').length, 1);
 });
 
 test('resetting a lost identity is visible to contacts as a key change', async () => {
