@@ -2302,3 +2302,6 @@ h4 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacin
 .btn-danger:hover:not(:disabled) {
   opacity: 0.92;
 }
+
+/* Verification must stay reachable above call and meeting overlays. */
+.modal-overlay--top { z-index: 1100; }

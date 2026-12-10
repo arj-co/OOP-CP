@@ -66,7 +66,9 @@ class Device:
         if expect_code is not None:
             assert code == expect_code, f'{self.label}: safety code {code} != {expect_code}'
         self.page.click('#verify-confirm')
-        self.page.wait_for_selector('.verify-dialog', state='detached', timeout=15000)
+        # The dialog closes, or moves straight on to the next account waiting to be verified.
+        wait(lambda: self.page.locator('.verify-dialog .safety-code').count() == 0
+             or self.page.locator('.verify-dialog .safety-code').inner_text() != code, f'{self.label}: verification accepted', 15)
         return code
 
     def has(self, text, kind=None):

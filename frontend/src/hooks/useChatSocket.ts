@@ -809,6 +809,10 @@ export function useChatSocket(): ChatSocketAPI {
       }
 
       case 'call_failed': {
+        // Make sure the other side is released too, not only this browser.
+        if (callRef.current && callRef.current.id !== 'pending') {
+          sendFrame({ version: 1, type: 'call_end', call_id: callRef.current.id });
+        }
         setCurrentCall(null);
         setCallError(frame.detail ?? 'Call could not be started.');
         break;
