@@ -60,8 +60,9 @@ export default function SettingsView({
           <section className="settings-card">
             <h3>Privacy &amp; Media</h3>
             <p className="text-sm text-secondary" style={{ lineHeight: 1.6 }}>
-              Attachments are uploaded over HTTPS with authenticated access control.
-              Live 1-to-1 calls and group video meetings use encrypted WebRTC media streams.
+              Direct messages, group chats, attachments, call setup and group meeting video are
+              end-to-end encrypted in this browser. The Global channel is not. Manage devices and
+              verified contacts under Security.
             </p>
           </section>
         </div>
