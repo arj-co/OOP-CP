@@ -353,6 +353,23 @@ export class ChatWebSocketBridge {
       try {
         const parsed = JSON.parse(messageStr) as Record<string, unknown>;
         if (parsed.version === 1 &&
+            (parsed.type === 'msg_direct_req' || parsed.type === 'room_msg_req')) {
+          const content = typeof parsed.content === 'string' ? parsed.content : '';
+          if (!content.startsWith('MLS1:') && !content.startsWith('MLSCTL1:')) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                version: 1,
+                type: 'error',
+                id: typeof parsed.id === 'string' ? parsed.id : undefined,
+                code: 'ERR_E2EE_REQUIRED',
+                detail: 'Direct and room messages must use an MLS encrypted envelope.',
+                status: 'error',
+              }));
+            }
+            return;
+          }
+        }
+        if (parsed.version === 1 &&
             (parsed.type === 'account_register_req' || parsed.type === 'login_req')) {
           parsed.client_ip = session.remoteAddress;
           messageStr = JSON.stringify(parsed);

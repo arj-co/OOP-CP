@@ -173,6 +173,7 @@ export default function App() {
           <GroupMeetingOverlay
             roomName={meetingRoom}
             getCredentials={api.getRoomMeetingCredentials}
+            getMediaKey={api.getRoomMeetingMediaKey}
             onClose={() => setMeetingRoom(null)}
           />
         </Suspense>

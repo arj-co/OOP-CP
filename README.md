@@ -157,6 +157,8 @@ The console client connects to `127.0.0.1:8080` on the same machine as the
 server. Choose sign-in or account creation, then enter your username and
 passphrase. Password input is hidden. Browser clients connect through the
 HTTPS/WSS bridge described in [`docs/PHASE2_SETUP.md`](docs/PHASE2_SETUP.md).
+The E2EE scope and implementation stages are in
+[`docs/END_TO_END_ENCRYPTION.md`](docs/END_TO_END_ENCRYPTION.md).
 Usernames must be 1–32 characters and may contain letters, digits, `_`, and `-`.
 
 ## Client commands

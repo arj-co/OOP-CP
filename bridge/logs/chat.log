@@ -1,0 +1,36 @@
+[2026-12-10 17:57:19] [INFO] Server starting.
+[2026-12-10 17:57:19] [INFO] Message store initialized (last_id: 0, last_room_instance: 0).
+[2026-12-10 17:57:19] [INFO] POSIX networking initialized (SIGPIPE ignored).
+[2026-12-10 17:57:19] [INFO] Server socket created.
+[2026-12-10 17:57:19] [INFO] Server bound to port 8096.
+[2026-12-10 17:57:19] [INFO] Server listening on port 8096.
+[2026-12-10 17:57:19] [INFO] Client connected: 127.0.0.1:43996
+[2026-12-10 17:57:19] [INFO] Client connected: 127.0.0.1:44012
+[2026-12-10 17:57:19] [INFO] Client connected: 127.0.0.1:44016
+[2026-12-10 17:57:19] [INFO] Account created and logged in: AliceE2E (127.0.0.1:43996)
+[2026-12-10 17:57:19] [INFO] User joined: AliceE2E
+[2026-12-10 17:57:19] [INFO] Account created and logged in: BobE2E (127.0.0.1:44012)
+[2026-12-10 17:57:19] [INFO] User joined: BobE2E
+[2026-12-10 17:57:19] [INFO] Account created and logged in: CharlieE2E (127.0.0.1:44016)
+[2026-12-10 17:57:19] [INFO] User joined: CharlieE2E
+[2026-12-10 17:57:19] [INFO] Direct message committed and ACKed from AliceE2E to BobE2E (msg_id: msg-2)
+[2026-12-10 17:57:19] [INFO] Direct message committed and ACKed from AliceE2E to BobE2E (msg_id: msg-3)
+[2026-12-10 17:57:20] [INFO] Room created: media-room by AliceE2E
+[2026-12-10 17:57:20] [INFO] User BobE2E joined room media-room
+[2026-12-10 17:57:20] [INFO] User disconnected: AliceE2E
+[2026-12-10 17:57:20] [INFO] User disconnected: BobE2E
+[2026-12-10 17:57:20] [INFO] User disconnected: CharlieE2E
+[2026-12-10 17:57:20] [INFO] Server shutting down.
+[2026-12-10 17:57:20] [INFO] Server stopped.
+[2026-12-10 17:57:20] [INFO] Server starting.
+[2026-12-10 17:57:20] [INFO] Message store initialized (last_id: 5, last_room_instance: 1).
+[2026-12-10 17:57:20] [INFO] POSIX networking initialized (SIGPIPE ignored).
+[2026-12-10 17:57:20] [INFO] Server socket created.
+[2026-12-10 17:57:20] [INFO] Server bound to port 8096.
+[2026-12-10 17:57:20] [INFO] Server listening on port 8096.
+[2026-12-10 17:57:21] [INFO] Client connected: 127.0.0.1:47104
+[2026-12-10 17:57:21] [INFO] User logged in: BobE2E (127.0.0.1:47104)
+[2026-12-10 17:57:21] [INFO] User joined: BobE2E
+[2026-12-10 17:57:21] [INFO] User disconnected: BobE2E
+[2026-12-10 17:57:21] [INFO] Server shutting down.
+[2026-12-10 17:57:21] [INFO] Server stopped.

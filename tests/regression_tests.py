@@ -3153,6 +3153,103 @@ def run_all_tests():
             stop_server(client_server)
         cleanup_db(client_db)
 
+    # Test 57: Message content is not written to server logs
+    print("\n--- Test 57: Chat message bodies are absent from server logs ---")
+    privacy_server = None
+    privacy_sockets = []
+    privacy_db = os.path.abspath(f"test_log_privacy_{os.getpid()}.db")
+    privacy_markers = [
+        f"E2EE_PUBLIC_LOG_SENTINEL_{time.time_ns()}",
+        f"E2EE_DIRECT_LOG_SENTINEL_{time.time_ns()}",
+        f"E2EE_ROOM_LOG_SENTINEL_{time.time_ns()}",
+    ]
+    try:
+        privacy_port = find_free_port()
+        cleanup_db(privacy_db)
+        privacy_server = start_server(privacy_port, privacy_db)
+
+        def privacy_user(username, req_id):
+            sock = BufferedSocket()
+            sock.connect((HOST, privacy_port))
+            privacy_sockets.append(sock)
+            request = {
+                "version": 1,
+                "type": "account_register_req",
+                "password": "RegressionPass123",
+                "username": username,
+                "id": req_id,
+            }
+            sock.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            ack = recv_matching(sock, ["account_register_ack"], timeout=3.0)
+            if not ack or ack.get("username") != username:
+                raise RuntimeError(f"registration failed for {username}: {ack}")
+            return sock
+
+        privacy_alice = privacy_user("LogPrivacyAlice57", "reg-log-a57")
+        privacy_bob = privacy_user("LogPrivacyBob57", "reg-log-b57")
+
+        privacy_alice.sendall((json.dumps({
+            "version": 1, "type": "msg_send", "id": "pub-log-57", "content": privacy_markers[0],
+        }) + "\n").encode("utf-8"))
+        pub_ack = recv_matching(privacy_alice, ["msg_ack"], timeout=3.0)
+        pub_delivery = recv_matching(privacy_bob, ["msg_broadcast"], timeout=3.0)
+
+        privacy_alice.sendall((json.dumps({
+            "version": 1, "type": "msg_direct_req", "id": "dm-log-57",
+            "to": "LogPrivacyBob57", "content": privacy_markers[1],
+        }) + "\n").encode("utf-8"))
+        dm_ack = recv_matching(privacy_alice, ["msg_direct_ack"], timeout=3.0)
+        dm_delivery = recv_matching(privacy_bob, ["msg_direct"], timeout=3.0)
+
+        privacy_alice.sendall((json.dumps({
+            "version": 1, "type": "room_create_req", "id": "room-create-log-57", "room": "#logprivacy57",
+        }) + "\n").encode("utf-8"))
+        room_created = recv_matching(privacy_alice, ["room_create_resp"], timeout=3.0)
+        privacy_bob.sendall((json.dumps({
+            "version": 1, "type": "room_join_req", "id": "room-join-log-57", "room": "#logprivacy57",
+        }) + "\n").encode("utf-8"))
+        room_joined = recv_matching(privacy_bob, ["room_join_resp"], timeout=3.0)
+        privacy_alice.sendall((json.dumps({
+            "version": 1, "type": "room_msg_req", "id": "room-msg-log-57",
+            "room": "#logprivacy57", "content": privacy_markers[2],
+        }) + "\n").encode("utf-8"))
+        room_ack = recv_matching(privacy_alice, ["room_msg_ack"], timeout=3.0)
+        room_delivery = recv_matching(privacy_bob, ["room_msg"], timeout=3.0)
+
+        routes_ok = all([
+            pub_ack and pub_delivery and pub_delivery.get("content") == privacy_markers[0],
+            dm_ack and dm_delivery and dm_delivery.get("content") == privacy_markers[1],
+            room_created and room_joined and room_ack and room_delivery and room_delivery.get("content") == privacy_markers[2],
+        ])
+        if not routes_ok:
+            raise RuntimeError("one or more public/direct/room messages did not complete normally")
+
+        for sock in privacy_sockets:
+            sock.close()
+        privacy_sockets.clear()
+        stop_server(privacy_server)
+        privacy_server = None
+
+        log_file = os.path.abspath(os.path.join("logs", "chat.log"))
+        with open(log_file, "r", encoding="utf-8", errors="replace") as log_stream:
+            logs = log_stream.read()
+        leaked = [marker for marker in privacy_markers if marker in logs]
+        if leaked:
+            results["Test 57: Chat message bodies are absent from server logs"] = f"Failed (logged {leaked})"
+            print(f"Test 57 FAILED: message body sentinel(s) found in {log_file}: {leaked}")
+        else:
+            results["Test 57: Chat message bodies are absent from server logs"] = "Passed"
+            print("Test 57 PASSED: public, direct, and room message bodies were not written to chat.log.")
+    except Exception as e:
+        results["Test 57: Chat message bodies are absent from server logs"] = f"Failed ({e})"
+        print("Test 57 FAILED with exception:", e)
+    finally:
+        for sock in privacy_sockets:
+            sock.close()
+        if privacy_server is not None:
+            stop_server(privacy_server)
+        cleanup_db(privacy_db)
+
     print("\n================ FINAL TEST SUMMARY ================")
     all_passed = True
     for test_name, status in results.items():

@@ -281,15 +281,15 @@ async function runTests() {
     // ── Private messaging ─────────────────────────────────────────────────
     await test('T6: A sends DM to B — A gets msg_direct_ack, B gets msg_direct', async () => {
       const id = makeId();
-      sesA.send({ version: 1, type: 'msg_direct_req', id, to: 'test_bob', content: 'Secret from Alice' });
+      sesA.send({ version: 1, type: 'msg_direct_req', id, to: 'test_bob', content: 'MLS1:U2VjcmV0IGZyb20gQWxpY2U=' });
       const [ackA, dmB] = await Promise.all([
         sesA.waitFor(f => f.type === 'msg_direct_ack' && f.id === id, 'msg_direct_ack'),
-        sesB.waitFor(f => f.type === 'msg_direct' && (f.content as string)?.includes('Secret from Alice'), 'msg_direct'),
+        sesB.waitFor(f => f.type === 'msg_direct' && (f.content as string)?.includes('U2VjcmV0IGZyb20gQWxpY2U='), 'msg_direct'),
       ]);
       assert(ackA.status === 'ok', `ack status=${ackA.status}`);
       assert((ackA.to as string) === 'test_bob', `ack.to=${ackA.to}`);
       assert((dmB.from as string) === 'test_alice', `msg_direct.from=${dmB.from}`);
-      assert((dmB.content as string) === 'Secret from Alice', `content=${dmB.content}`);
+      assert((dmB.content as string) === 'MLS1:U2VjcmV0IGZyb20gQWxpY2U=', `content=${dmB.content}`);
     });
 
     await test('T7: msg_direct_ack does NOT appear as msg_broadcast on A', async () => {
@@ -368,14 +368,14 @@ async function runTests() {
 
     await test('T14: A sends room message; A gets room_msg_ack; B gets room_msg', async () => {
       const id = makeId();
-      sesA.send({ version: 1, type: 'room_msg_req', id, room: testRoom, content: 'Room hello!' });
+      sesA.send({ version: 1, type: 'room_msg_req', id, room: testRoom, content: 'MLS1:Um9vbSBoZWxsbyE=' });
       const [ackA, msgB] = await Promise.all([
         sesA.waitFor(f => f.type === 'room_msg_ack' && f.id === id, 'room_msg_ack'),
         sesB.waitFor(f => f.type === 'room_msg' && f.room === testRoom, 'room_msg'),
       ]);
       assert(ackA.status === 'ok', `room_msg_ack status=${ackA.status}`);
       assert((msgB.from as string) === 'test_alice', `room_msg.from=${msgB.from}`);
-      assert((msgB.content as string) === 'Room hello!', `content=${msgB.content}`);
+      assert((msgB.content as string) === 'MLS1:Um9vbSBoZWxsbyE=', `content=${msgB.content}`);
     });
 
     await test('T15: A disconnects gracefully; B receives leave notification', async () => {
